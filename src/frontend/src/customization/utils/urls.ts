@@ -24,5 +24,5 @@ export function getHealthCheckUrl(): string {
 }
 
 export const LangflowButtonRedirectTarget = () => {
-  return "https://langflow.org";
+  return "";
 };

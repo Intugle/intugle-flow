@@ -1,4 +1,4 @@
-//import LangflowLogoColor from "@/assets/LangflowLogocolor.svg?react";
+//import IntugleLogo from "@/assets/IntugleLogo.svg?react";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -14,7 +14,7 @@ import { LangflowButtonRedirectTarget } from "@/customization/utils/urls";
 import { isAuthenticatedPlayground } from "@/modals/IOModal/helpers/playground-auth";
 import { useUtilityStore } from "@/stores/utilityStore";
 import { swatchColors } from "@/utils/styleUtils";
-import LangflowLogoColor from "../../assets/LangflowLogoColor.svg?react";
+import IntugleLogo from "../../assets/IntugleLogo.svg?react";
 import IconComponent from "../../components/common/genericIconComponent";
 import ShadTooltip from "../../components/common/shadTooltipComponent";
 import { Button } from "../../components/ui/button";
@@ -450,7 +450,7 @@ export default function IOModal({
                       variant="primary"
                       className="w-full !rounded-xl shadow-lg"
                     >
-                      <LangflowLogoColor aria-hidden="true" />
+                      <IntugleLogo aria-hidden="true" />
                       <div className="text-sm">
                         {t("modal.io.builtWithLangflow")}
                       </div>
@@ -472,7 +472,7 @@ export default function IOModal({
                     onClick={LangflowButtonClick}
                     aria-label={t("modal.io.builtWithLangflow")}
                   >
-                    <LangflowLogoColor
+                    <IntugleLogo
                       className="h-[18px] w-[18px] scale-150"
                       aria-hidden="true"
                     />

@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-export const APP_NAME = "Langflow";
+export const APP_NAME = "Intugle Flow";
 
 /**
  * Builds the tab title for a page. Titles that already carry the product name

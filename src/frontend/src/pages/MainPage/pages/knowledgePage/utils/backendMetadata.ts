@@ -41,7 +41,7 @@ export const getKnowledgeBaseBackendTarget = (
   }
 
   if (backendType === "chroma") return "Migration required";
-  if (backendType === "sqlite") return "Stored locally in Langflow";
+  if (backendType === "sqlite") return "Stored locally in Intugle Flow";
 
   if (backendType === "opensearch") {
     const indexName = backendConfig.index_name;

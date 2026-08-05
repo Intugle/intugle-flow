@@ -82,7 +82,7 @@ export const DB_PROVIDER_OPTIONS: DBProviderOption[] = [
     id: "sqlite",
     label: "SQLite Local",
     description:
-      "Local vector storage bundled with Langflow. No additional configuration required.",
+      "Local vector storage bundled with Intugle Flow. No additional configuration required.",
     icon: "database",
     status: "available",
     defaultEnabled: true,
