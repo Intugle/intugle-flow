@@ -25,9 +25,9 @@ MAX_INPUT_LENGTH = 2000
 
 REFUSAL_MESSAGE = (
     "I'm sorry, but I can't process that request. "
-    "I'm the Langflow Assistant and I can help you with "
-    "Langflow components, flows, and technical questions. "
-    "Please rephrase your question about Langflow."
+    "I'm the Intugle Flow Assistant and I can help you with "
+    "Intugle Flow components, flows, and technical questions. "
+    "Please rephrase your question about Intugle Flow."
 )
 
 ACT_AS_PATTERN = re.compile(r"\bact\s+as\s+(a|an|if\s+you\s+were)\s+", re.IGNORECASE)
@@ -45,6 +45,10 @@ def _is_component_role_phrase(text: str, match: re.Match[str]) -> bool:
     return bool(_COMPONENT_ROLE_SUBJECT.search(text[: match.start()]))
 
 
+# Prompt injection patterns: (compiled_regex, violation_description)
+# Each pattern targets a specific injection technique.
+# Patterns are intentionally specific to avoid false positives on
+# legitimate Intugle Flow questions (e.g., "how do I ignore errors").
 INJECTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Instruction override attempts
     (

@@ -21,9 +21,9 @@ DANGEROUS_CALLS: dict[str, str] = {
     "__import__": "Use of __import__() is forbidden in components",
     "globals": "Use of globals() is forbidden in components",
     "locals": "Use of locals() is forbidden in components",
-    # Raw file access — components must use Langflow's File components,
+    # Raw file access — components must use Intugle Flow's File components,
     # not open arbitrary paths (e.g. /etc/passwd, SSH keys).
-    "open": "Use of open() is forbidden in components — use Langflow's File components",
+    "open": "Use of open() is forbidden in components — use Intugle Flow's File components",
     "breakpoint": "Use of breakpoint() is forbidden in components",
 }
 
@@ -136,7 +136,7 @@ def _is_blocked_attribute(attr: str | None, *, include_expression_methods: bool 
 
 # Non-call attribute *reads* that are forbidden: (module, attr, message).
 # Secret/env exfiltration is the concrete threat — components must use
-# Langflow's variable/secret service, never raw process env.
+# Intugle Flow's variable/secret service, never raw process env.
 DANGEROUS_ATTRIBUTE_READS: list[tuple[str, str, str]] = [
     # Generated components must use the component APIs for access to application data.
     *[
@@ -181,8 +181,8 @@ DANGEROUS_ATTRIBUTE_READS: list[tuple[str, str, str]] = [
             "lfx.utils.util",
         )
     ],
-    ("os", "environ", "os.environ is forbidden — use Langflow's variable/secret service"),
-    ("os", "environb", "os.environb is forbidden. Use Langflow's variable/secret service"),
+    ("os", "environ", "os.environ is forbidden — use Intugle Flow's variable/secret service"),
+    ("os", "environb", "os.environb is forbidden. Use Intugle Flow's variable/secret service"),
     ("gc", "garbage", "gc.garbage is forbidden in components (server object recovery)"),
     ("logging", "config", "logging.config is forbidden in components — use logging.getLogger() for logging"),
     ("unittest.mock", "_get_target", "unittest.mock._get_target is forbidden in components"),
@@ -276,7 +276,7 @@ DANGEROUS_ATTR_CALLS: list[tuple[str, str, str]] = [
     ("asyncio", "create_subprocess_shell", "asyncio.create_subprocess_shell() is forbidden"),
     ("asyncio.subprocess", "create_subprocess_exec", "asyncio.subprocess.create_subprocess_exec() is forbidden"),
     ("asyncio.subprocess", "create_subprocess_shell", "asyncio.subprocess.create_subprocess_shell() is forbidden"),
-    ("os", "system", "os.system() is forbidden — use Langflow's built-in integrations"),
+    ("os", "system", "os.system() is forbidden — use Intugle Flow's built-in integrations"),
     ("os", "popen", "os.popen() is forbidden"),
     ("os", "execl", "os.execl() is forbidden"),
     ("os", "execle", "os.execle() is forbidden"),
@@ -320,9 +320,9 @@ DANGEROUS_ATTR_CALLS: list[tuple[str, str, str]] = [
     # File-descriptor redirection wires a socket to a shell (reverse shell).
     ("os", "dup2", "os.dup2() is forbidden in components"),
     ("os", "dup", "os.dup() is forbidden in components"),
-    ("os", "getenv", "os.getenv() is forbidden — use Langflow's variable/secret service"),
-    ("os", "getenvb", "os.getenvb() is forbidden. Use Langflow's variable/secret service"),
-    ("os", "get_exec_path", "os.get_exec_path() is forbidden. Use Langflow's variable/secret service"),
+    ("os", "getenv", "os.getenv() is forbidden — use Intugle Flow's variable/secret service"),
+    ("os", "getenvb", "os.getenvb() is forbidden. Use Intugle Flow's variable/secret service"),
+    ("os", "get_exec_path", "os.get_exec_path() is forbidden. Use Intugle Flow's variable/secret service"),
     ("os", "putenv", "os.putenv() is forbidden in components"),
     ("shutil", "rmtree", "shutil.rmtree() is forbidden"),
     ("shutil", "move", "shutil.move() is forbidden in components"),
