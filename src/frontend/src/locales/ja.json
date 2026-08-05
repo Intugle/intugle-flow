@@ -3079,11 +3079,11 @@
   "common.intugleLogoDark": "Intugle Flow ロゴ（ダーク）",
   "common.intugleLogoLight": "Intugle Flow ロゴライト",
   "deleteAccount.logoTitle": "Intugle Flowのロゴ",
-  "help.getIntugle FlowDesktop": "Intugle Flow Desktopを入手する",
-  "modal.io.builtWithIntugle Flow": "Intugle Flowで構築",
-  "modal.io.builtWithIntugle FlowTooltip": "Intugle Flowで構築",
   "settings.dbProviders.chromaDescription": "Chromaは、Intugle Flowと同じディスク上にベクトルを保存し、デフォルトで有効になっています。 ここでこれを選択すると、新しいナレッジベースのデフォルトのプロバイダーになります。",
   "settings.dbProviders.providers.chroma.description": "Intugle Flowに同梱されているローカルベクトルストレージ。 追加の設定は不要です。",
   "storeApiKey.description": "Intugle Flow Storeへのアクセス権限を管理します。",
-  "storeApiKey.title": "Intugle Flowストア"
+  "storeApiKey.title": "Intugle Flowストア",
+  "help.getIntugleFlowDesktop": "Intugle Flow Desktopを入手する",
+  "modal.io.builtWithIntugleFlow": "Intugle Flowで構築",
+  "modal.io.builtWithIntugleFlowTooltip": "Intugle Flowで構築"
 }

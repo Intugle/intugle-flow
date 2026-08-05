@@ -3079,11 +3079,11 @@
   "common.intugleLogoDark": "Logotipo de Intugle Flow en tono oscuro",
   "common.intugleLogoLight": "Logotipo de Intugle Flow Light",
   "deleteAccount.logoTitle": "Logotipo de Intugle Flow",
-  "help.getIntugle FlowDesktop": "Descargar Intugle Flow Desktop",
-  "modal.io.builtWithIntugle Flow": "Creado con Intugle Flow",
-  "modal.io.builtWithIntugle FlowTooltip": "Creado con Intugle Flow",
   "settings.dbProviders.chromaDescription": "Chroma almacena los vectores en el disco junto a Intugle Flow y está activado de forma predeterminada. Si lo seleccionas aquí, se convertirá en el proveedor predeterminado para las nuevas bases de conocimientos.",
   "settings.dbProviders.providers.chroma.description": "Almacenamiento local de vectores integrado en Intugle Flow. No es necesaria ninguna configuración adicional.",
   "storeApiKey.description": "Gestionar el acceso a la tienda de Intugle Flow.",
-  "storeApiKey.title": "Tienda Intugle Flow"
+  "storeApiKey.title": "Tienda Intugle Flow",
+  "help.getIntugleFlowDesktop": "Descargar Intugle Flow Desktop",
+  "modal.io.builtWithIntugleFlow": "Creado con Intugle Flow",
+  "modal.io.builtWithIntugleFlowTooltip": "Creado con Intugle Flow"
 }

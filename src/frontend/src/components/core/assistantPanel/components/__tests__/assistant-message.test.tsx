@@ -229,7 +229,7 @@ describe("AssistantMessageItem", () => {
   });
 
   describe("assistant messages", () => {
-    it("should render assistant label with Langflow icon", () => {
+    it("should render assistant label with Intugle icon", () => {
       const message = createMessage({
         role: "assistant",
         content: "Here is your component",
@@ -238,8 +238,8 @@ describe("AssistantMessageItem", () => {
 
       render(<AssistantMessageItem message={message} />);
 
-      expect(screen.getByText("Langflow Assistant")).toBeInTheDocument();
-      expect(screen.getByAltText("Langflow Assistant")).toBeInTheDocument();
+      expect(screen.getByText("Intugle Flow Assistant")).toBeInTheDocument();
+      expect(screen.getByAltText("Intugle Flow Assistant")).toBeInTheDocument();
     });
   });
 

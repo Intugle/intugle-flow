@@ -3078,11 +3078,11 @@
   "common.intugleLogoDark": "Intugle Flow 深色版标志",
   "common.intugleLogoLight": "Intugle Flow 标志灯",
   "deleteAccount.logoTitle": "Intugle Flow 标志",
-  "help.getIntugle FlowDesktop": "获取 Intugle Flow 桌面版",
-  "modal.io.builtWithIntugle Flow": "由 Intugle Flow 构建",
-  "modal.io.builtWithIntugle FlowTooltip": "由 Intugle Flow 构建",
   "settings.dbProviders.chromaDescription": "Chroma 将矢量数据存储在 Intugle Flow 旁边的磁盘上，并且默认处于启用状态。 在此处选中它，将使其成为新建知识库的默认提供程序。",
   "settings.dbProviders.providers.chroma.description": "与 Intugle Flow 捆绑的本地向量存储。 无需额外配置。",
   "storeApiKey.description": "管理对 Intugle Flow 商店的访问权限。",
-  "storeApiKey.title": "Intugle Flow 商店"
+  "storeApiKey.title": "Intugle Flow 商店",
+  "help.getIntugleFlowDesktop": "获取 Intugle Flow 桌面版",
+  "modal.io.builtWithIntugleFlow": "由 Intugle Flow 构建",
+  "modal.io.builtWithIntugleFlowTooltip": "由 Intugle Flow 构建"
 }

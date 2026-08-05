@@ -3076,13 +3076,13 @@
   "settings.dbProviders.serverConfiguration": "Configured from the server environment. Leave the fields unchanged to use that configuration.",
   "settings.dbProviders.chromaDescription": "Chroma stores vectors on disk next to Intugle Flow and is enabled by default. Selecting it here makes it the default provider for new Knowledge Bases.",
   "settings.dbProviders.providers.chroma.description": "Local vector storage bundled with Intugle Flow. No additional configuration required.",
-  "modal.io.builtWithIntugle Flow": "Built with Intugle Flow",
-  "modal.io.builtWithIntugle FlowTooltip": "Built with Intugle Flow",
   "storeApiKey.title": "Intugle Flow Store",
   "storeApiKey.description": "Manage access to the Intugle Flow Store.",
-  "help.getIntugle FlowDesktop": "Get Intugle Flow Desktop",
   "deleteAccount.logoTitle": "Intugle Flow logo",
   "common.intugleLogo": "Intugle Flow Logo",
   "common.intugleLogoLight": "Intugle Flow Logo Light",
-  "common.intugleLogoDark": "Intugle Flow Logo Dark"
+  "common.intugleLogoDark": "Intugle Flow Logo Dark",
+  "modal.io.builtWithIntugleFlow": "Built with Intugle Flow",
+  "modal.io.builtWithIntugleFlowTooltip": "Built with Intugle Flow",
+  "help.getIntugleFlowDesktop": "Get Intugle Flow Desktop"
 }
