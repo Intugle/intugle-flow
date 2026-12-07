@@ -300,7 +300,8 @@ override-dependencies = [
     "playwright>=1.59.0",  # Latest available on PyPI; ensures updated Chromium with CVE fixes
     "authlib>=1.9.1,<2.0.0",  # Reject empty JWS signatures and empty HMAC keys.
     "PyJWT>=2.15.1,<3.0.0",  # CVE-2026-102266, CVE-2026-102267, CVE-2026-102271, CVE-2026-102272, CVE-2026-102274
-    "virtualenv>=21.14.4,<22.0.0",  # Scanner reported virtualenv 21.7.0; use the latest compatible release.
+    "virtualenv>=21.15.6,<22.0.0",  # CVE-2026-113713, CVE-2026-115586, and CVE-2026-113714 through CVE-2026-113725
+    "packaging>=26.3",  # Required by virtualenv>=21.15.6
     "Werkzeug>=3.1.9,<4.0.0",  # Scanner reported Werkzeug 3.1.8; use the latest compatible release.
     # Temporary compatibility valve: langchain-litellm 0.6.1-0.7.0 cap
     # cryptography below 49; 0.5.1 is the newest release without that cap.
