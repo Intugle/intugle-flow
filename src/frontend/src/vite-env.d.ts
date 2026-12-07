@@ -30,6 +30,12 @@ interface ImportMeta {
   readonly env: ImportMetaEnv;
 }
 
+interface Window {
+  __LANGFLOW_RUNTIME_CONFIG__?: {
+    LANGFLOW_UNAUTHORIZED_REDIRECT_URL?: string;
+  };
+}
+
 declare module "*.svg" {
   const content: string;
   export default content;
