@@ -32,10 +32,11 @@ RUN microdnf install -y tar xz \
         curl \
     && microdnf clean all
 
-# Copy only backend source (excludes frontend)
+# Copy backend and bundle sources (excludes frontend)
 COPY ./src/backend ./src/backend
 COPY ./src/lfx ./src/lfx
 COPY ./src/sdk ./src/sdk
+COPY ./src/bundles ./src/bundles
 COPY ./docker/build_lxml.sh /tmp/build_lxml.sh
 
 # Create venv and install langflow-base with dependencies
@@ -60,7 +61,40 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip install "lxml==6.1.1" \
         ./src/sdk \
         ./src/lfx \
-        "./src/backend/base[complete,postgresql]"
+        "./src/backend/base[complete,postgresql]" \
+        "./src/bundles/lfx-bundles[all-no-torch]" \
+        ./src/bundles/duckduckgo \
+        ./src/bundles/arxiv \
+        ./src/bundles/ibm \
+        ./src/bundles/docling \
+        ./src/bundles/datastax \
+        ./src/bundles/toolguard \
+        ./src/bundles/openai \
+        ./src/bundles/anthropic \
+        ./src/bundles/azure \
+        ./src/bundles/ollama \
+        ./src/bundles/amazon \
+        ./src/bundles/cohere \
+        ./src/bundles/oracle \
+        ./src/bundles/firecrawl \
+        ./src/bundles/nextplaid \
+        ./src/bundles/paddle \
+        ./src/bundles/vllm \
+        ./src/bundles/empiriolabs \
+        ./src/bundles/openai-compatible \
+        ./src/bundles/exa \
+        ./src/bundles/valkey \
+        ./src/bundles/google \
+        ./src/bundles/confluent \
+        ./src/bundles/serply \
+        ./src/bundles/serpingapi \
+        ./src/bundles/microsoft \
+        ./src/bundles/slack \
+        ./src/bundles/memory \
+        "plotly>=6.9.0" \
+        "kaleido>=1.3.0" \
+        "mem0ai>=2.0.16,<3.0.0" \
+        "azure-identity>=1.25.3,<2.0.0"
 
 # Install the same base/LFX wheels published by the release workflow. The base
 # wheel includes web assets, which do not belong in the backend-only image.
