@@ -152,11 +152,9 @@ describe("HelpDropdown", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("canvas_controls_dropdown_docs"));
-    expect(window.open).toHaveBeenCalledWith(
-      "https://docs.langflow.org",
-      "_blank",
-    );
+    expect(
+      screen.queryByTestId("canvas_controls_dropdown_docs"),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("canvas_controls_dropdown_shortcuts"));
     expect(mockNavigate).toHaveBeenCalledWith("/settings/shortcuts");

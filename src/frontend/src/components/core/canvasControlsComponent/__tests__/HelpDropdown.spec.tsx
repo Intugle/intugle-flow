@@ -80,8 +80,9 @@ describe("HelpDropdownView", () => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId("canvas_controls_dropdown_docs"));
-    expect(openLink).toHaveBeenCalledWith("https://docs");
+    expect(
+      screen.queryByTestId("canvas_controls_dropdown_docs"),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("canvas_controls_dropdown_shortcuts"));
     expect(navigateTo).toHaveBeenCalledWith("/settings/shortcuts");
@@ -92,7 +93,7 @@ describe("HelpDropdownView", () => {
     expect(openLink).toHaveBeenCalledWith("https://bugs");
 
     fireEvent.click(
-      screen.getByTestId("canvas_controls_dropdown_get_langflow_desktop"),
+      screen.getByTestId("canvas_controls_dropdown_get_intugle_desktop"),
     );
     expect(openLink).toHaveBeenCalledWith("https://desktop");
 

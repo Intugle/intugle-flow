@@ -50,7 +50,7 @@ describe("AssistantInput", () => {
 
   it("blocks send when the saved model is absent from the latest authorized catalog", async () => {
     localStorage.setItem(
-      "langflow-assistant-selected-model",
+      "intugle-assistant-selected-model",
       JSON.stringify({
         id: "OpenAI-gpt-4o",
         name: "gpt-4o",
@@ -237,7 +237,7 @@ describe("AssistantInput", () => {
         displayName: "gpt-4o",
       };
       localStorage.setItem(
-        "langflow-assistant-selected-model",
+        "intugle-assistant-selected-model",
         JSON.stringify(model),
       );
       render(<AssistantInput {...defaultProps} onSend={onSend} />);
@@ -371,7 +371,7 @@ describe("AssistantInput", () => {
     it("should_clear_draft_on_send", async () => {
       const onDraftChange = jest.fn();
       localStorage.setItem(
-        "langflow-assistant-selected-model",
+        "intugle-assistant-selected-model",
         JSON.stringify({
           id: "OpenAI-gpt-4o",
           name: "gpt-4o",
@@ -396,7 +396,7 @@ describe("AssistantInput", () => {
   describe("message clearing", () => {
     it("should clear textarea after sending", async () => {
       localStorage.setItem(
-        "langflow-assistant-selected-model",
+        "intugle-assistant-selected-model",
         JSON.stringify({
           id: "OpenAI-gpt-4o",
           name: "gpt-4o",
@@ -535,7 +535,7 @@ describe("AssistantInput", () => {
   describe("message length limit", () => {
     const primeModel = () =>
       localStorage.setItem(
-        "langflow-assistant-selected-model",
+        "intugle-assistant-selected-model",
         JSON.stringify({
           id: "openai/gpt-4",
           name: "gpt-4",

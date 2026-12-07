@@ -61,7 +61,7 @@ describe("AssistantInput slash commands", () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem(
-      "langflow-assistant-selected-model",
+      "intugle-assistant-selected-model",
       JSON.stringify(MODEL),
     );
     useUtilityStore
@@ -266,7 +266,7 @@ describe("AssistantInput slash commands", () => {
 
   it("should_not_recall_input_history_while_the_menu_is_open", async () => {
     localStorage.setItem(
-      "langflow-assistant-input-history",
+      "intugle-assistant-input-history",
       JSON.stringify(["previous prompt"]),
     );
     const { user, textarea } = setup();

@@ -156,7 +156,7 @@ describe("AssistantPanel scoped model authorization", () => {
     jest.clearAllMocks();
     localStorage.clear();
     localStorage.setItem(
-      "langflow-assistant-selected-model",
+      "intugle-assistant-selected-model",
       JSON.stringify(SAVED_MODEL),
     );
     mockCatalogReady = true;

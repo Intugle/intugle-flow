@@ -39,25 +39,9 @@ describe("LangflowCounts", () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it("exposes accessible names for the GitHub and Discord links via sr-only text", () => {
-    render(<LangflowCounts />);
+  it("renders nothing when community links are disabled", () => {
+    const { container } = render(<LangflowCounts />);
 
-    expect(
-      screen.getByRole("button", { name: "Go to GitHub repo" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Go to Discord server" }),
-    ).toBeInTheDocument();
-  });
-
-  it("hides the numeric star/discord counts from the accessibility tree (surfaced only via sr-only name)", () => {
-    mockDarkStoreState = { stars: 42000, discordCount: 1234 };
-    render(<LangflowCounts />);
-
-    const starsCount = screen.getByText("42k");
-    expect(starsCount).toHaveAttribute("aria-hidden", "true");
-
-    const discordCountEl = screen.getByText("1k");
-    expect(discordCountEl).toHaveAttribute("aria-hidden", "true");
+    expect(container).toBeEmptyDOMElement();
   });
 });

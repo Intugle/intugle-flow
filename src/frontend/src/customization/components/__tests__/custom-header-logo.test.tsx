@@ -1,7 +1,7 @@
 import { render } from "@testing-library/react";
 import CustomHeaderLogo from "../custom-header-logo";
 
-jest.mock("@/assets/LangflowLogo.svg?react", () => ({
+jest.mock("@/assets/IntugleIcon.svg?react", () => ({
   __esModule: true,
   default: ({ className, ...props }: { className?: string }) => (
     <svg data-testid="langflow-logo" className={className} {...props} />

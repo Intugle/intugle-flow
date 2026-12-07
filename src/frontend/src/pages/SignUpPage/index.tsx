@@ -2,6 +2,7 @@ import * as Form from "@radix-ui/react-form";
 import { type FormEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
 import IntugleIcon from "@/assets/IntugleIcon.svg?react";
+import ShadTooltip from "@/components/common/shadTooltipComponent";
 import InputComponent from "@/components/core/parameterRenderComponent/components/inputComponent";
 import { extractApiErrorMessage } from "@/controllers/API/helpers/extract-api-error-message";
 import { useAddUser } from "@/controllers/API/queries/auth";
