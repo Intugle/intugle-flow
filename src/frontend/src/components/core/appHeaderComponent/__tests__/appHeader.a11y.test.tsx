@@ -17,10 +17,6 @@ jest.mock("@/components/common/modelProviderCountComponent", () => ({
   __esModule: true,
   default: () => null,
 }));
-jest.mock("@/customization/components/custom-AccountMenu", () => ({
-  __esModule: true,
-  default: () => null,
-}));
 jest.mock("@/customization/components/custom-langflow-counts", () => ({
   __esModule: true,
   default: () => null,
@@ -50,6 +46,7 @@ describe("AppHeader accessibility", () => {
 
     expect(screen.getByTestId("app-header")).toBeInTheDocument();
     expect(screen.getByTestId("notification_button")).toBeInTheDocument();
+    expect(screen.getByTestId("header-beta-badge")).toHaveTextContent("Beta");
   });
 
   it("should_expose_header_as_banner_landmark", () => {
@@ -63,6 +60,19 @@ describe("AppHeader accessibility", () => {
 
     expect(screen.getByTestId("notification_button")).toHaveAttribute(
       "aria-label",
+    );
+  });
+
+  it("should_name_theme_and_settings_buttons", () => {
+    renderHeader();
+
+    expect(screen.getByTestId("theme_button")).toHaveAttribute(
+      "aria-label",
+      "Theme",
+    );
+    expect(screen.getByTestId("settings_button")).toHaveAttribute(
+      "aria-label",
+      "Settings",
     );
   });
 

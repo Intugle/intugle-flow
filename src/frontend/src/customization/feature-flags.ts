@@ -17,6 +17,8 @@ export const ENABLE_MCP = true;
 export const ENABLE_MCP_NOTICE = false;
 export const ENABLE_KNOWLEDGE_BASES = true;
 export const ENABLE_INSPECTION_PANEL = true;
+export const ENABLE_DOCS = false;
+export const ENABLE_VERSION = false;
 // Keeps the Triggers palette category (the Schedule trigger) hidden until
 // TRG-7 ships the enable toggle and state badge. Flow-save reconciliation
 // creates trigger rows in `pending`, and only the enable endpoint arms them,

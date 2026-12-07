@@ -5,7 +5,11 @@ import { CustomAccountMenuCommunityLinks } from "@/customization/components/cust
 import { CustomAccountMenuNavigationItems } from "@/customization/components/custom-account-menu-navigation-items";
 import { CustomHeaderMenuItemsTitle } from "@/customization/components/custom-header-menu-items-title";
 import { CustomProfileIcon } from "@/customization/components/custom-profile-icon";
-import { ENABLE_DATASTAX_LANGFLOW } from "@/customization/feature-flags";
+import {
+  ENABLE_DATASTAX_LANGFLOW,
+  ENABLE_DOCS,
+  ENABLE_VERSION,
+} from "@/customization/feature-flags";
 import { useCustomNavigate } from "@/customization/hooks/use-custom-navigate";
 import useAuthStore from "@/stores/authStore";
 import { useDarkStore } from "@/stores/darkStore";
@@ -55,44 +59,48 @@ export const AccountMenu = () => {
       <HeaderMenuItems position="right" classNameSize="w-[272px]">
         <div className="divide-y divide-foreground/10">
           <CustomHeaderMenuItemsTitle />
-          <div>
-            <div className="h-[44px] items-center px-4 pt-3">
-              <div className="flex items-center justify-between">
-                <span
-                  data-testid="menu_version_button"
-                  id="menu_version_button"
-                  className="text-sm"
-                >
-                  {t("account.version")}
-                </span>
-                <div
-                  className={cn(
-                    "float-right text-xs",
-                    isLatestVersion && "text-accent-emerald-foreground",
-                    !isLatestVersion && "text-accent-amber-foreground",
-                  )}
-                >
-                  {version}{" "}
-                  {isLatestVersion
-                    ? t("account.latest")
-                    : t("account.updateAvailable")}
+          {ENABLE_VERSION && (
+            <div>
+              <div className="h-[44px] items-center px-4 pt-3">
+                <div className="flex items-center justify-between">
+                  <span
+                    data-testid="menu_version_button"
+                    id="menu_version_button"
+                    className="text-sm"
+                  >
+                    {t("account.version")}
+                  </span>
+                  <div
+                    className={cn(
+                      "float-right text-xs",
+                      isLatestVersion && "text-accent-emerald-foreground",
+                      !isLatestVersion && "text-accent-amber-foreground",
+                    )}
+                  >
+                    {version}{" "}
+                    {isLatestVersion
+                      ? t("account.latest")
+                      : t("account.updateAvailable")}
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div>
             <CustomAccountMenuNavigationItems
               onNavigate={(path) => navigate(path)}
             />
-            <HeaderMenuItemLink
-              newPage
-              href={ENABLE_DATASTAX_LANGFLOW ? DATASTAX_DOCS_URL : DOCS_URL}
-            >
-              <span data-testid="menu_docs_button" id="menu_docs_button">
-                {t("account.docs")}
-              </span>
-            </HeaderMenuItemLink>
+            {ENABLE_DOCS && (
+              <HeaderMenuItemLink
+                newPage
+                href={ENABLE_DATASTAX_LANGFLOW ? DATASTAX_DOCS_URL : DOCS_URL}
+              >
+                <span data-testid="menu_docs_button" id="menu_docs_button">
+                  {t("account.docs")}
+                </span>
+              </HeaderMenuItemLink>
+            )}
           </div>
 
           <CustomAccountMenuCommunityLinks />
