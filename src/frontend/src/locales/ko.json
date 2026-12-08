@@ -3077,5 +3077,12 @@
   "common.intugleLogo": "Intugle Flow Logo",
   "common.intugleLogoLight": "Intugle Flow Logo Light",
   "common.intugleLogoDark": "Intugle Flow Logo Dark",
-  "help.getIntugleFlowDesktop": "Get Intugle Flow Desktop"
+  "help.getIntugleFlowDesktop": "Get Intugle Flow Desktop",
+  "modal.io.builtWithIntugleFlow": "Intugle Flow로 제작",
+  "modal.io.builtWithIntugleFlowTooltip": "Intugle Flow로 제작",
+  "deleteAccount.logoTitle": "Intugle Flow 로고",
+  "storeApiKey.title": "Intugle Flow 스토어",
+  "storeApiKey.description": "Intugle Flow 스토어에 대한 액세스를 관리합니다.",
+  "settings.dbProviders.chromaDescription": "Chroma는 Intugle Flow와 같은 디스크에 벡터를 저장하며 기본적으로 활성화되어 있습니다. 여기서 이것을 선택하면 새로운 지식 베이스의 기본 공급자가 됩니다.",
+  "settings.dbProviders.providers.chroma.description": "Intugle Flow에 함께 제공되는 로컬 벡터 스토리지입니다. 추가 구성이 필요하지 않습니다."
 }

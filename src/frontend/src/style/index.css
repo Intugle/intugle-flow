@@ -34,7 +34,7 @@
     --destructive-foreground: 0 0% 100%;
     --border: 220 13% 87%;               /* #dde1e6 */
     --input: 220 13% 87%;
-    --control-boundary: 240 6% 57%;      /* hsl(240, 6%, 57%) — WCAG 1.4.11 */
+    --control-boundary: 240 6% 54%;      /* hsl(240, 6%, 54%) — WCAG 1.4.11, ≥3:1 on --muted */
     --ring: 217 91% 60%;                 /* #3b82f6 */
     --radius: 0.5rem;
 
