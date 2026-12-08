@@ -326,6 +326,14 @@ jobs:
       # Pin the default PR runner to a version supported by Playwright 1.60.
       runs-on: ${{ inputs['runs-on'] || github.event.inputs['runs-on'] || 'ubuntu-24.04' }}
       ref: ${{ inputs.ref || github.ref }}
+  test-docs-build:
+    needs: path-filter
+    if: |
+      always() &&
+      !cancelled() &&
+      (inputs.run-all-tests || needs.path-filter.outputs.docs == 'true')
+    name: Test Docs Build
+    uses: ./.github/workflows/docs_test.yml
 
   test-templates:
     needs: [path-filter, set-ci-condition]
@@ -511,6 +519,7 @@ jobs:
         test-backend,
         test-frontend-unit,
         test-frontend,
+        test-docs-build,
         test-templates,
         test-docker,
         test-object-storage,
@@ -571,6 +580,8 @@ jobs:
                   "  - Frontend Unit Tests: Check React components and unit test logic"
                 elif $job == "test-frontend" then
                   "  - Frontend E2E Tests: Check integration tests and UI functionality"
+                elif $job == "test-docs-build" then
+                  "  - Documentation Build: Check documentation syntax and build process"
                 elif $job == "test-templates" then
                   "  - Template Tests: Check starter project templates"
                 elif $job == "test-docker" then
