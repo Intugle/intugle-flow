@@ -37,6 +37,9 @@ GitHub's push notice reports **61 vulnerabilities on the existing default
 branch** (3 critical, 9 high, 22 moderate, 27 low). This is not a scan of the
 upgrade branch; image/dependency scanning remains a rollout gate.
 
+`gh pr edit` hit GitHub's deprecated Projects-classic query. The PR description
+was updated successfully through the REST API instead.
+
 ## Issues
 
 | Issue | Status / resolution |
