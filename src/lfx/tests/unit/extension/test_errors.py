@@ -60,6 +60,8 @@ def _err(code: str, **kw: object) -> ExtensionError:
 # Lines are intentionally long so the diff between expected and actual is one
 # line per change; ``noqa: E501`` is intentional throughout this dict.
 _FIRST_LINE_EXPECTATIONS: dict[str, str] = {
+    "integration-identity-conflict": "error[integration-identity-conflict]: Ambiguous integration metadata: msg",
+    "lfx-version-too-old": "error[lfx-version-too-old]: Unsupported integration manifest: msg",
     "manifest-not-found": "error[manifest-not-found]: No extension.json or [tool.langflow.extension] entry found in loc.",  # noqa: E501
     "manifest-invalid": "error[manifest-invalid]: Invalid manifest at loc: msg",
     "manifest-unreadable": "error[manifest-unreadable]: Could not read manifest at loc: msg",
@@ -77,6 +79,7 @@ _FIRST_LINE_EXPECTATIONS: dict[str, str] = {
     "execute-imports-failed": "error[execute-imports-failed]: Subprocess import probe (--execute-imports) failed for loc: msg",  # noqa: E501
     "version-constraint-unsatisfied": "error[version-constraint-unsatisfied]: Manifest at loc declares lfx.compat='content', which does not include this lfx package's BUNDLE_API_VERSION; refusing to load.",  # noqa: E501
     "module-import-failed": "error[module-import-failed]: Failed to import bundle module loc: msg",
+    "optional-dependency-missing": "error[optional-dependency-missing]: Manifest-less bundle module loc was skipped because optional dependency 'content' is not installed.",  # noqa: E501
     "duplicate-component-name": "error[duplicate-component-name]: Duplicate Component class name 'content' in bundle loc; component class names must be unique within a bundle.",  # noqa: E501
     "duplicate-distribution": "error[duplicate-distribution]: Two installed distributions share the canonical name 'content'; the lexicographically-first manifest path wins. Locations: loc.",  # noqa: E501
     "duplicate-inline-bundle": "error[duplicate-inline-bundle]: Inline bundle name 'content' appears in multiple LANGFLOW_COMPONENTS_PATH entries; first wins. Locations: loc.",  # noqa: E501

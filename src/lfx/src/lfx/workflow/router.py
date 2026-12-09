@@ -20,7 +20,7 @@ import asyncio
 import contextlib
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -29,6 +29,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from lfx.cli.common import execute_graph_with_capture
 from lfx.cli.runtime_variables import apply_global_vars_to_graph, build_request_variables_from_global_vars
 from lfx.events.event_manager import create_stream_tokens_event_manager
+from lfx.observability import execution_protocol
 from lfx.processing.process import run_graph_internal
 from lfx.run._defaults import apply_run_defaults
 from lfx.schema.schema import InputValueRequest
@@ -44,6 +45,7 @@ from lfx.services.variable.request_scope import (
     reset_no_env_fallback,
     reset_request_variables,
 )
+from lfx.utils.async_helpers import RUN_CANCEL_GRACE_SECONDS, cancel_and_wait
 from lfx.workflow.actions import WorkflowAction
 from lfx.workflow.adapters import (
     STREAM_ADAPTERS,
@@ -53,6 +55,11 @@ from lfx.workflow.converters import (
     create_error_response,
     parse_workflow_run_request,
     run_response_to_workflow_response,
+)
+from lfx.workflow.end_user_identity import (
+    EndUserIdentityRequiredError,
+    end_user_required_detail,
+    resolve_serving_scope,
 )
 
 if TYPE_CHECKING:
@@ -86,6 +93,7 @@ class _WorkflowEventQueue:
     def __init__(self, maxsize: int) -> None:
         self._queue: asyncio.Queue[_QueueItem] = asyncio.Queue(maxsize=maxsize)
         self._overflowed = False
+        self._closed = False
         self._loop = asyncio.get_running_loop()
         self._overflow_task: asyncio.Task[None] | None = None
 
@@ -97,12 +105,12 @@ class _WorkflowEventQueue:
         return await self._queue.get()
 
     async def put(self, item: _QueueItem) -> None:
-        if self._overflowed:
+        if self._overflowed or self._closed:
             return
         await self._queue.put(item)
 
     def put_nowait(self, item: _QueueItem) -> None:
-        if self._overflowed:
+        if self._overflowed or self._closed:
             return
         try:
             self._queue.put_nowait(item)
@@ -120,6 +128,16 @@ class _WorkflowEventQueue:
         await self._queue.put((f"error-{uuid4()}", json.dumps(payload).encode("utf-8"), time.time()))
         await self._queue.put((None, None, time.time()))
 
+    def close(self) -> None:
+        """Mark the consumer gone: later puts return at once and a blocked put is released.
+
+        Nothing reads the queue after the consumer stops, so the run's terminal sentinel
+        ``put`` on a full queue would otherwise block forever and pin the run task.
+        """
+        self._closed = True
+        while not self._queue.empty():
+            self._queue.get_nowait()
+
     async def aclose(self) -> None:
         if self._overflow_task is not None and not self._overflow_task.done():
             self._overflow_task.cancel()
@@ -133,6 +151,53 @@ class _RunResponse:
 
     outputs: list[Any] | None
     session_id: str | None
+
+
+def _scope_parsed_to_end_user(parsed, flow, http_request: Request):
+    """Scope a parsed run to its serving-plane end-user identity.
+
+    Reads the trusted end-user header (per lfx serving settings), merges an
+    identified user's id into the effective ``session_id`` so ``(end-user id,
+    session_id)`` keys per-user memory, and returns the updated parsed run. A
+    request with no identity runs anonymously: it is moved into the reserved
+    ``anon::`` namespace (so it cannot address an identified session's memory)
+    and marked non-persisting; enforcement of the no-persist contract is applied
+    where the run executes.
+
+    Feature-off (no header configured) and the fail-closed trust gate are handled
+    by :func:`resolve_serving_scope` (the shared entry-point helper), so with the
+    default settings this is a no-op and behavior is byte-for-byte identical to before
+    the feature existed.
+
+    Raises:
+        HTTPException: 401 when identity is required but absent.
+    """
+    default_session_id = flow.session_id_default or flow.flow_id
+    try:
+        scoped = resolve_serving_scope(
+            http_request=http_request,
+            requested_session_id=parsed.session_id,
+            default_session_id=default_session_id,
+        )
+    except EndUserIdentityRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=end_user_required_detail(exc),
+        ) from exc
+
+    # Feature off: leave the parsed run untouched.
+    if scoped is None:
+        return parsed
+    # An anonymous request runs ephemerally: scoped.persist is False, which the
+    # execution path threads onto the graph so astore_message skips the DB write.
+    # ``end_user_id`` (None for anonymous) is stamped onto the graph at the build site
+    # so downstream services scope per-user state to the end user.
+    return replace(
+        parsed,
+        session_id=scoped.session_id,
+        persist_messages=scoped.persist,
+        end_user_id=scoped.end_user_id,
+    )
 
 
 async def check_developer_api_enabled() -> None:
@@ -176,7 +241,7 @@ def _reject_unsupported_fields(parsed: ParsedWorkflowRun) -> None:
     if unsupported:
         fields = ", ".join(unsupported)
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "error": "Unsupported request fields",
                 "code": "LFX_SERVE_UNSUPPORTED_FIELDS",
@@ -213,7 +278,7 @@ def _validate_output_ids(output_ids: list[str] | None, terminal_node_ids: list[s
     unknown = [output_id for output_id in output_ids if output_id not in known]
     if unknown:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "error": "Unknown output_ids",
                 "code": "UNKNOWN_OUTPUT_IDS",
@@ -255,14 +320,15 @@ async def run_workflow_sync(
     # os.environ credentials the operator disabled with LFX_SERVE_NO_ENV_FALLBACK.
     no_env_fallback_token = activate_no_env_fallback(disabled=bool(graph.context.get("no_env_fallback")))
     try:
-        run_outputs, session_id = await run_graph_internal(
-            graph,
-            flow_id,
-            stream=False,
-            session_id=parsed.session_id,
-            inputs=_build_inputs(parsed),
-            outputs=terminal_ids,
-        )
+        with execution_protocol("lfx.serve"):
+            run_outputs, session_id = await run_graph_internal(
+                graph,
+                flow_id,
+                stream=False,
+                session_id=parsed.session_id,
+                inputs=_build_inputs(parsed),
+                outputs=terminal_ids,
+            )
     except Exception as exc:  # noqa: BLE001
         return create_error_response(
             flow_id=flow_id,
@@ -317,13 +383,16 @@ async def stream_workflow_frames(
     async def drive() -> None:
         nonlocal drive_error
         try:
-            await execute_graph_with_capture(
-                graph,
-                parsed.input_value or None,
-                session_id=parsed.session_id,
-                event_manager=event_manager,
-                user_id=user_id,
-            )
+            # drive() is its own task, so the set/reset pair cannot straddle the enclosing
+            # generator's suspension points.
+            with execution_protocol("lfx.serve"):
+                await execute_graph_with_capture(
+                    graph,
+                    parsed.input_value or None,
+                    session_id=parsed.session_id,
+                    event_manager=event_manager,
+                    user_id=user_id,
+                )
             # lfx's async_start does not emit a terminal ``end`` event (the
             # langflow build loop does). Emit one so the adapter closes the run
             # cleanly: the agui adapter rides RUN_FINISHED on translating ``end``,
@@ -360,11 +429,13 @@ async def stream_workflow_frames(
                 yield _format_sse(event.data_json, seq)
                 seq += 1
     finally:
-        if not run_task.done():
-            run_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await run_task
-        await queue.aclose()
+        queue.close()
+        # One cancel, not one per event-loop tick from a cancelled response scope; see
+        # cancel_and_wait for why a bare ``await run_task`` here re-cancels the run.
+        try:
+            await cancel_and_wait(run_task, grace_seconds=RUN_CANCEL_GRACE_SECONDS)
+        finally:
+            await queue.aclose()
 
 
 def create_workflow_router(
@@ -422,7 +493,7 @@ def create_workflow_router(
         # caller may access it (matches the pre-seam handler's precedence).
         if request.stream_protocol not in STREAM_ADAPTERS:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={
                     "error": "Unknown stream_protocol",
                     "code": "UNKNOWN_STREAM_PROTOCOL",
@@ -435,13 +506,17 @@ def create_workflow_router(
         await host.authorize(caller, flow, WorkflowAction.EXECUTE)
 
         parsed = parse_workflow_run_request(request)
+        # Serving-plane end-user scoping: merge an identified end-user into the
+        # effective session_id so per-user memory is isolated. No-op under the
+        # default settings (feature off / header untrusted).
+        parsed = _scope_parsed_to_end_user(parsed, flow, http_request)
         if not host.supports_request_overrides:
             _reject_unsupported_fields(parsed)
 
         if parsed.mode == "background":
             if not host.supports_background:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail={
                         "error": "Unsupported mode",
                         "code": "LFX_SERVE_UNSUPPORTED_MODE",

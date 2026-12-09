@@ -1,161 +1,99 @@
-import * as dotenv from "dotenv";
-import path from "path";
+import fs from "node:fs";
+import path from "node:path";
 import { expect, test } from "../../fixtures";
 import { awaitBootstrapTest } from "../../utils/await-bootstrap-test";
 
-import { TEXTS } from "../../utils/constants/texts";
+let flowId: string;
+test.beforeEach(async ({ page }) => {
+  flowId = "";
+  await awaitBootstrapTest(page, { skipModal: true, seedFlowIfEmpty: false });
+  const flow = JSON.parse(
+    fs.readFileSync(
+      path.join(__dirname, "../../assets/a2a/echo-agent.json"),
+      "utf8",
+    ),
+  );
+  const response = await page.request.post("/api/v1/flows/", {
+    data: { ...flow, name: `E2E Traces ${crypto.randomUUID()}` },
+  });
+  expect(response.ok(), await response.text()).toBeTruthy();
+  flowId = (await response.json()).id;
+  await page.goto(`/flow/${flowId}`);
+});
+
+test.afterEach(async ({ page }) => {
+  if (!flowId) return;
+  const response = await page.request.delete("/api/v1/flows/", {
+    data: [flowId],
+  });
+  expect(response.ok(), await response.text()).toBeTruthy();
+});
 
 test(
-  "should able to see and interact with Traces",
+  "shows an empty Traces tab before any run",
   { tag: ["@release", "@workspace", "@api"] },
-
   async ({ page }) => {
-    if (!process.env.CI) {
-      dotenv.config({ path: path.resolve(__dirname, "../../.env") });
-    }
-
-    test.skip(
-      !process?.env?.OPENAI_API_KEY,
-      "OPENAI_API_KEY required to run this test",
-    );
-
-    await awaitBootstrapTest(page);
-
-    await page.getByTestId("side_nav_options_all-templates").click();
-    // Tie the wait to the actual flow-creation network response. On Windows
-    // CI the click → canvas mount can outlast a 100s wait when the backend
-    // is under load, but if the POST /flows succeeds we know the page will
-    // navigate; we then wait for the canvas with a generous budget.
-    const flowCreatePromise = page.waitForResponse(
-      (response) =>
-        /\/api\/v1\/flows\/?(?:\?|$)/.test(response.url()) &&
-        response.request().method() === "POST" &&
-        response.status() === 201,
-      { timeout: 120000 },
-    );
-    await page
-      .getByRole("heading", { name: TEXTS.templateBasicPrompting })
-      .click();
-    await flowCreatePromise;
-    await page.waitForSelector('[data-testid="canvas_controls_dropdown"]', {
-      timeout: 100000,
-    });
-    await expect(page.getByTestId(/.*rf__node.*/).first()).toBeVisible({
-      timeout: 30000,
-    });
-    let outdatedComponents = await page.getByTestId("update-button").count();
-    const maxUpdateIterations = 20;
-    let updateIterations = 0;
-    while (outdatedComponents > 0) {
-      if (++updateIterations > maxUpdateIterations) {
-        throw new Error(
-          `update-button count did not reach 0 after ${maxUpdateIterations} iterations (last count: ${outdatedComponents})`,
-        );
-      }
-      await page.getByTestId("update-button").first().click();
-      outdatedComponents = await page.getByTestId("update-button").count();
-    }
-
-    let filledApiKey = await page.getByTestId("remove-icon-badge").count();
-    const maxBadgeIterations = 20;
-    let badgeIterations = 0;
-    while (filledApiKey > 0) {
-      if (++badgeIterations > maxBadgeIterations) {
-        throw new Error(
-          `remove-icon-badge count did not reach 0 after ${maxBadgeIterations} iterations (last count: ${filledApiKey})`,
-        );
-      }
-      await page.getByTestId("remove-icon-badge").first().click();
-      filledApiKey = await page.getByTestId("remove-icon-badge").count();
-    }
-
-    await page.getByRole("button", { name: "Traces" }).first().click();
+    await page.getByTestId("sidebar-nav-traces").click();
+    await expect(
+      page.getByText("No Data Available", { exact: true }),
+    ).toBeVisible();
+    await page.getByTestId("traces-refresh-button").click();
     await expect(
       page.getByText("No Data Available", { exact: true }),
     ).toBeVisible();
   },
 );
 
-test.skip(
-  "should able to see traces after running a flow",
+test(
+  "records a successful run, opens its spans, downloads and clears its traces",
   { tag: ["@release", "@workspace", "@api"] },
-
   async ({ page }) => {
-    if (!process.env.CI) {
-      dotenv.config({ path: path.resolve(__dirname, "../../.env") });
-    }
-    test.skip(
-      !process?.env?.OPENAI_API_KEY,
-      "OPENAI_API_KEY required to run this test",
-    );
-
-    await awaitBootstrapTest(page);
-
-    await page.getByTestId("side_nav_options_all-templates").click();
-    // Tie the wait to the actual flow-creation network response. On Windows
-    // CI the click → canvas mount can outlast a 100s wait when the backend
-    // is under load, but if the POST /flows succeeds we know the page will
-    // navigate; we then wait for the canvas with a generous budget.
-    const flowCreatePromise = page.waitForResponse(
-      (response) =>
-        /\/api\/v1\/flows\/?(?:\?|$)/.test(response.url()) &&
-        response.request().method() === "POST" &&
-        response.status() === 201,
-      { timeout: 120000 },
-    );
-    await page
-      .getByRole("heading", { name: TEXTS.templateBasicPrompting })
-      .click();
-    await flowCreatePromise;
-    await page.waitForSelector('[data-testid="canvas_controls_dropdown"]', {
-      timeout: 100000,
-    });
-    await expect(page.getByTestId(/.*rf__node.*/).first()).toBeVisible({
-      timeout: 30000,
-    });
-    let outdatedComponents = await page.getByTestId("update-button").count();
-    const maxUpdateIterations = 20;
-    let updateIterations = 0;
-    while (outdatedComponents > 0) {
-      if (++updateIterations > maxUpdateIterations) {
-        throw new Error(
-          `update-button count did not reach 0 after ${maxUpdateIterations} iterations (last count: ${outdatedComponents})`,
-        );
-      }
-      await page.getByTestId("update-button").first().click();
-      outdatedComponents = await page.getByTestId("update-button").count();
-    }
-
-    let filledApiKey = await page.getByTestId("remove-icon-badge").count();
-    const maxBadgeIterations = 20;
-    let badgeIterations = 0;
-    while (filledApiKey > 0) {
-      if (++badgeIterations > maxBadgeIterations) {
-        throw new Error(
-          `remove-icon-badge count did not reach 0 after ${maxBadgeIterations} iterations (last count: ${filledApiKey})`,
-        );
-      }
-      await page.getByTestId("remove-icon-badge").first().click();
-      filledApiKey = await page.getByTestId("remove-icon-badge").count();
-    }
-
+    // Requires a local backend with LANGFLOW_DEACTIVATE_TRACING=false.
     await page.getByTestId("playground-btn-flow-io").click();
+    await page.getByTestId("input-chat-playground").fill("E2E trace echo");
     await page.getByTestId("button-send").click();
-    await page.waitForFunction(
-      () => {
-        const text = document.body?.innerText || "";
-        return /Finished|Error occurred/i.test(text);
+    await expect(page.getByText("E2E trace echo", { exact: true })).toHaveCount(
+      2,
+      {
+        timeout: 60_000,
       },
-      null,
-      { timeout: 60000 },
     );
     await page.getByTestId("playground-close-button").click();
     await page.getByTestId("sidebar-nav-traces").click();
-    await page.waitForTimeout(50000);
-    await page.getByLabel("Reload").click();
-    await page.getByRole("gridcell", { name: /Hello/i }).first().click({
-      timeout: 60000,
-    });
-    await page.getByText("Run");
+
+    const cell = page.getByRole("gridcell", { name: /E2E trace echo/ }).first();
+    await expect
+      .poll(
+        async () => {
+          await page.getByTestId("traces-refresh-button").click();
+          return cell.isVisible();
+        },
+        {
+          timeout: 60_000,
+          message:
+            "Successful run must produce a trace (enable backend tracing)",
+        },
+      )
+      .toBe(true);
+    await cell.click();
+    await expect(page.getByTestId("trace-detail-view")).toBeVisible();
+    await expect(page.getByTestId("span-tree")).toBeVisible();
+    await expect(page.getByTestId("span-detail")).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download", exact: true }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe(`runs-${flowId}.json`);
+    expect(await download.failure()).toBeNull();
+
+    await page.getByTestId("traces-delete-all-button").click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Clear All", exact: true })
+      .click();
+    await expect(
+      page.getByText("No Data Available", { exact: true }),
+    ).toBeVisible();
   },
 );

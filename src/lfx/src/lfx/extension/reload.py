@@ -75,6 +75,7 @@ from lfx.extension.bundle_registry import (
     ReloadInProgressError,
 )
 from lfx.extension.errors import ExtensionError
+from lfx.extension.integration_conflicts import IntegrationConflictError
 from lfx.extension.loader import (
     DEFAULT_MODULE_NAMESPACE,
     SLOT_EXTRA,
@@ -451,6 +452,7 @@ def _run_pipeline_body(
             effective_source,
             slot=effective_slot,
             module_namespace=staging_namespace,
+            bundle_name=bundle,
         )
 
     # ---------- Stage 2: validate ----------
@@ -504,6 +506,7 @@ def _run_pipeline_body(
         extension_version=staging.extension_version or (previous.extension_version if previous else "0.0.0"),
         slot=effective_slot,
         components=new_components,
+        integrations=tuple(staging.integrations),
         distribution=staging.distribution,
         source_path=effective_source,
     )
@@ -514,6 +517,18 @@ def _run_pipeline_body(
     # an RLock, so install_bundle()'s own internal acquire is a no-op
     # reentry while this context is active.
     with registry.write_locked():
+        try:
+            registry.validate_bundle(new_record)
+        except IntegrationConflictError as exc:
+            result = _failure(
+                bundle=bundle,
+                reload_id=reload_id,
+                errors=exc.errors,
+                warnings=tuple(staging.warnings),
+                previous=previous,
+            )
+            _emit_bundle_reload_event(result, user_id=user_id)
+            return result
         swap_warnings = _swap_sys_modules(
             previous=previous,
             new_components=new_components,

@@ -80,6 +80,101 @@ class ParsedWorkflowRun:
     globals: dict[str, str] = field(default_factory=dict)
     # Client-supplied dedupe key for background submits (ignored by sync/stream).
     idempotency_key: str | None = None
+    # Whether this run may persist chat memory. Set False by the serving-plane
+    # end-user scoping for anonymous requests (ephemeral, no persisted memory);
+    # True for every other run so existing behavior is unchanged.
+    persist_messages: bool = True
+    # Serving-plane end-user id, set by the end-user scoping seam for an identified
+    # request; stamped onto ``graph.end_user_id`` at the build site so services scope
+    # per-user state to the end user. ``None`` for anonymous / feature-off / editor
+    # runs, so those are byte-for-byte unchanged.
+    end_user_id: str | None = None
+    # Server-derived before component sanitization; never accepted from the request body.
+    component_substitution_warning: str | None = None
+    # AG-UI only: whether the stream may carry the flow's graph state (node ids,
+    # per-node status and output) alongside the conversation. True keeps today's
+    # behavior, which the canvas depends on; False narrows the stream to the
+    # conversation for third-party AG-UI clients.
+    expose_graph_state: bool = True
+    # Whether to mirror message-shaped EventManager events as ``langflow.event``
+    # CUSTOM frames. Separate from ``expose_graph_state`` because it is the
+    # conversation in its v1 shape, not graph state: the public playground needs
+    # it (its chat-view has no TEXT_MESSAGE_* handling yet) on a stream that must
+    # still carry no graph state. A third-party client reads the AG-UI
+    # primitives, so opting out of graph state opts out of the mirror too.
+    emit_v1_side_channel: bool = True
+
+
+# Protocols whose graph state is off unless the caller asks for it. ``agui``
+# exists to serve third-party clients, which consume the conversation and have
+# no use for the flow's internals; ``langflow`` is a passthrough whose existing
+# callers already parse the per-vertex shape, so it stays on.
+_GRAPH_STATE_OFF_BY_DEFAULT: frozenset[str] = frozenset({"agui"})
+
+
+def redact_component_identity(event_data: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a message payload with every ``properties.source`` emptied.
+
+    A message names the component that produced it, and for an LLM component
+    ``source.source`` is the model name. That is graph identity rather than
+    conversation, so a stream running without graph state must not carry it.
+
+    ``Message.model_dump()`` carries the same properties twice, once at the top
+    level and once under ``data``, so both are cleared: redacting only the outer
+    copy leaves the id on the wire. The keys stay present (clients read them
+    unconditionally); only the values go. Copied rather than mutated: the caller
+    hands the same payload to the adapter afterwards.
+    """
+    redacted = _redact_source(event_data)
+    nested = redacted.get("data")
+    if isinstance(nested, dict):
+        redacted = {**redacted, "data": _redact_source(nested)}
+    return redacted
+
+
+def _redact_source(payload: dict[str, Any]) -> dict[str, Any]:
+    """Empty ``properties.source`` on one level of a message payload."""
+    properties = payload.get("properties")
+    if not isinstance(properties, dict) or not isinstance(properties.get("source"), dict):
+        return payload
+    source = dict.fromkeys(properties["source"])
+    return {**payload, "properties": {**properties, "source": source}}
+
+
+def resolve_expose_graph_state(stream_protocol: str, *, requested: bool | None) -> bool:
+    """Resolve the tri-state request field against the wire protocol.
+
+    An explicit value always wins. ``None`` means the caller did not choose, so
+    the protocol's own default applies.
+
+    A caller who relies on the ``agui`` default is running against a default
+    that changed, so say it once per process. Not per request: it would be one
+    line per streamed run for an integration that is working as intended.
+    """
+    if requested is not None:
+        return requested
+    default_on = stream_protocol not in _GRAPH_STATE_OFF_BY_DEFAULT
+    if not default_on:
+        _warn_graph_state_default_once(stream_protocol)
+    return default_on
+
+
+_graph_state_default_warned = False
+
+
+def _warn_graph_state_default_once(stream_protocol: str) -> None:
+    global _graph_state_default_warned  # noqa: PLW0603
+    if _graph_state_default_warned:
+        return
+    _graph_state_default_warned = True
+    from lfx.log.logger import logger
+
+    logger.warning(
+        "stream_protocol=%r now defaults to expose_graph_state=false, so this run streams the conversation "
+        "without the flow's graph state (no per-node events or component outputs). Send "
+        "expose_graph_state=true to restore them. This notice is logged once per process.",
+        stream_protocol,
+    )
 
 
 def parse_workflow_run_request(request: WorkflowRunRequest) -> ParsedWorkflowRun:
@@ -95,6 +190,7 @@ def parse_workflow_run_request(request: WorkflowRunRequest) -> ParsedWorkflowRun
     Returns:
         ParsedWorkflowRun: the Langflow run parameters.
     """
+    expose_graph_state = resolve_expose_graph_state(request.stream_protocol, requested=request.expose_graph_state)
     return ParsedWorkflowRun(
         flow_id=request.flow_id,
         tweaks=request.tweaks,
@@ -108,6 +204,8 @@ def parse_workflow_run_request(request: WorkflowRunRequest) -> ParsedWorkflowRun
         data=request.data,
         files=request.files,
         globals=dict(request.globals or {}),
+        expose_graph_state=expose_graph_state,
+        emit_v1_side_channel=expose_graph_state,
         idempotency_key=getattr(request, "idempotency_key", None),
     )
 
@@ -487,23 +585,39 @@ def workflow_response_from_output_events(
     *,
     flow_id: str,
     job_id: str,
+    session_id: str | None = None,
+    fail_on_rejected: bool = False,
 ) -> WorkflowExecutionResponse:
     """Rebuild a completed-run response from durable ``output`` event payloads.
 
-    Background runs do not persist ``vertex_builds`` keyed by ``job_id``, so the
-    vertex-build reconstruction path finds nothing. The durable runner instead
-    captures each terminal ``output`` event the langflow adapter emits (an
-    ``OutputEvent``: a ``ComponentOutput`` plus its ``component_id``) into
+    The durable runner captures protocol-neutral terminal ``OutputEvent``
+    payloads (a ``ComponentOutput`` plus its ``component_id``) into
     ``Job.result``. Re-keying those by component id reproduces the same
     ``outputs`` map and resolved ``output`` that sync returns, so a completed
-    background run's GET status carries its result without a /events re-attach.
+    background run's GET status carries its result without a /events re-attach
+    or any ``vertex_build`` rows. Vertex-build reconstruction remains the
+    fallback for legacy, missing, or incomplete captures.
+
+    ``session_id`` is the session the run executed under, supplied by the caller
+    (the terminal output's ``content`` is a rendered string here, so it can't be
+    searched structurally the way the vertex-build path can). Passing it keeps
+    the completed background GET echoing the same chat/memory thread sync does; a
+    data-only flow correctly stays None.
+
+    Legacy callers remain tolerant of malformed stored entries and receive every
+    output that can be decoded. Callers with a secondary recovery source can set
+    ``fail_on_rejected`` to detect an incomplete conversion and fall back instead
+    of silently treating a partial result as authoritative.
     """
     outputs: dict[str, ComponentOutput] = {}
+    rejected = 0
     for item in output_events:
         if not isinstance(item, dict):
+            rejected += 1
             continue
         component_id = item.get("component_id")
-        if not component_id:
+        if not isinstance(component_id, str) or not component_id:
+            rejected += 1
             continue
         fields = {key: value for key, value in item.items() if key != "component_id"}
         try:
@@ -511,11 +625,16 @@ def workflow_response_from_output_events(
         except ValueError:
             # A malformed stored payload should not 500 the status read; skip it
             # and report whatever outputs did rebuild cleanly.
+            rejected += 1
             continue
+    if fail_on_rejected and rejected:
+        msg = f"Output conversion rejected {rejected} of {len(output_events)} stored events"
+        raise ValueError(msg)
     return WorkflowExecutionResponse(
         flow_id=flow_id,
         job_id=job_id,
         status=JobStatus.COMPLETED,
+        session_id=session_id,
         output=_resolve_output(outputs),
         outputs=outputs,
     )

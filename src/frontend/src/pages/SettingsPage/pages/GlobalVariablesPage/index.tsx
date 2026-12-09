@@ -13,18 +13,29 @@ import { useTranslation } from "react-i18next";
 import Dropdown from "@/components/core/dropdownComponent";
 import GlobalVariableModal from "@/components/core/GlobalVariableModal/GlobalVariableModal";
 import TableComponent from "@/components/core/parameterRenderComponent/components/tableComponent";
+import { Loading } from "@/components/ui/loading";
 import { PROVIDER_VARIABLE_MAPPING } from "@/constants/providerConstants";
+import {
+  PermissionsProvider,
+  usePermissions,
+} from "@/contexts/permissionsContext";
 import {
   useDeleteGlobalVariables,
   useGetGlobalVariables,
 } from "@/controllers/API/queries/variables";
+import CustomVariableShareAction from "@/customization/components/custom-variable-share-action";
 import type { GlobalVariable } from "@/types/global_variables";
-import IconComponent, {
-  ForwardedIconComponent,
-} from "../../../../components/common/genericIconComponent";
+import IconComponent from "../../../../components/common/genericIconComponent";
 import { Badge } from "../../../../components/ui/badge";
 import { Button } from "../../../../components/ui/button";
 import useAlertStore from "../../../../stores/alertStore";
+import SettingsPageHeader from "../../components/SettingsPageHeader";
+import {
+  authorizedVariableIds,
+  canMutateVariable,
+  consumeVariableSelectionSpace,
+  formatVariableValue,
+} from "./variableAccess";
 
 /** Let onCellKeyDown own Enter/Space so AG Grid does not also toggle selection. */
 function suppressRowActionKeys(params: SuppressKeyboardEventParams) {
@@ -35,7 +46,45 @@ function suppressRowActionKeys(params: SuppressKeyboardEventParams) {
 type FocusedCell = { rowIndex: number; colId: string };
 
 export default function GlobalVariablesPage() {
+  // Global Settings intentionally manages only global/unscoped variables.
+  const { data: globalVariables } = useGetGlobalVariables();
+  const resourceIds = useMemo(
+    () => globalVariables?.map((variable) => variable.id) ?? [],
+    [globalVariables],
+  );
+
+  return (
+    <PermissionsProvider
+      resourceType="variable"
+      resourceIds={resourceIds}
+      actions={["read", "write", "delete"]}
+      preservePreviousPermissions
+    >
+      <GlobalVariablesPageContent globalVariables={globalVariables} />
+    </PermissionsProvider>
+  );
+}
+
+function GlobalVariablesPageContent({
+  globalVariables,
+}: {
+  globalVariables: GlobalVariable[] | undefined;
+}) {
   const { t } = useTranslation();
+  const {
+    can,
+    isLoading: permissionsLoading,
+    isError: permissionsError,
+    permissions,
+  } = usePermissions();
+  const permissionState = useMemo(
+    () => ({
+      isLoading: permissionsLoading,
+      isError: permissionsError,
+      permissions,
+    }),
+    [permissions, permissionsError, permissionsLoading],
+  );
   const setErrorData = useAlertStore((state) => state.setErrorData);
   const [openModal, setOpenModal] = useState(false);
   const initialData = useRef<GlobalVariable | undefined>(undefined);
@@ -80,14 +129,14 @@ export default function GlobalVariablesPage() {
       suppressKeyboardEvent: suppressRowActionKeys,
     },
     {
+      headerName: t("globalVars.columnValue"),
       field: "value",
       valueFormatter: (params: ValueFormatterParams<GlobalVariable>) => {
-        const isCreditential = params.data?.type === "Credential";
-
-        if (isCreditential) {
-          return "*****";
-        }
-        return params.value ?? "";
+        return formatVariableValue(
+          params.data,
+          params.value,
+          t("globalVars.sharedValueHidden", "Shared value hidden"),
+        );
       },
       suppressKeyboardEvent: suppressRowActionKeys,
     },
@@ -101,11 +150,39 @@ export default function GlobalVariablesPage() {
       resizable: false,
       suppressKeyboardEvent: suppressRowActionKeys,
     },
+    {
+      headerName: t("globalVars.columnAccess", "Access"),
+      colId: "access",
+      cellRenderer: ({ data }: { data?: GlobalVariable }) =>
+        data?.is_owner === false ? (
+          <Badge variant="secondary" size="md" className="font-normal">
+            {t("globalVars.shared", "Shared")}
+          </Badge>
+        ) : null,
+      flex: 1,
+      suppressKeyboardEvent: suppressRowActionKeys,
+    },
+    {
+      headerName: t("globalVars.columnActions", "Actions"),
+      colId: "actions",
+      cellRenderer: ({ data }: { data?: GlobalVariable }) => {
+        if (!data) return null;
+        return (
+          <CustomVariableShareAction
+            resourceId={data.id}
+            resourceName={data.name}
+          />
+        );
+      },
+      flex: 1,
+      sortable: false,
+      filter: false,
+      suppressKeyboardEvent: suppressRowActionKeys,
+    },
   ];
 
   const [selectedRows, setSelectedRows] = useState<string[]>([]);
 
-  const { data: globalVariables } = useGetGlobalVariables();
   const { mutate: mutateDeleteGlobalVariable } = useDeleteGlobalVariables();
 
   // Get list of provider variable names to identify provider credentials
@@ -163,16 +240,63 @@ export default function GlobalVariablesPage() {
     }
   }, [globalVariables, providerVariableNames, setErrorData]);
 
-  async function removeVariables() {
-    selectedRows.map(async (row) => {
-      const id = globalVariables?.find((variable) => variable.name === row)?.id;
+  const revalidateSelectedRows = useCallback(
+    (ids: readonly string[]) =>
+      authorizedVariableIds(
+        ids,
+        validGlobalVariables,
+        "delete",
+        permissionState,
+        can,
+      ),
+    [can, permissionState, validGlobalVariables],
+  );
+
+  const deselectUnauthorizedRows = useCallback(
+    (authorizedIds: readonly string[]) => {
+      const authorized = new Set(authorizedIds);
+      const api = gridRef.current?.api;
+      if (!api || api.isDestroyed()) return;
+      api.forEachNode((node) => {
+        const id = node.data?.id;
+        if (node.isSelected() && (!id || !authorized.has(id)))
+          node.setSelected(false);
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (selectedRows.length === 0) return;
+    const authorizedIds = revalidateSelectedRows(selectedRows);
+    if (
+      authorizedIds.length === selectedRows.length &&
+      authorizedIds.every((id, index) => id === selectedRows[index])
+    )
+      return;
+
+    deselectUnauthorizedRows(authorizedIds);
+    setSelectedRows(authorizedIds);
+  }, [deselectUnauthorizedRows, revalidateSelectedRows, selectedRows]);
+
+  function removeVariables() {
+    const authorizedIds = revalidateSelectedRows(selectedRows);
+    if (authorizedIds.length !== selectedRows.length) {
+      deselectUnauthorizedRows(authorizedIds);
+      setSelectedRows(authorizedIds);
+    }
+
+    authorizedIds.forEach((id) => {
+      const row = validGlobalVariables.find((variable) => variable.id === id);
       mutateDeleteGlobalVariable(
         { id },
         {
           onError: () => {
             setErrorData({
               title: t("globalVars.errorDeletingVariable"),
-              list: [t("globalVars.errorIdNotFound", { name: row })],
+              list: [
+                t("globalVars.errorIdNotFound", { name: row?.name ?? id }),
+              ],
             });
           },
         },
@@ -229,6 +353,14 @@ export default function GlobalVariablesPage() {
   );
 
   function updateVariables(event: RowClickedEvent<GlobalVariable>) {
+    // AG Grid dispatches row clicks before a button's React stopPropagation.
+    if (
+      event.event?.target instanceof Element &&
+      event.event.target.closest('[col-id="actions"]')
+    ) {
+      return;
+    }
+    if (!canMutateVariable(event.data, "write", permissionState, can)) return;
     rememberFocusedCell(event.rowIndex, "name");
     initialData.current = event.data;
     setOpenModal(true);
@@ -237,6 +369,9 @@ export default function GlobalVariablesPage() {
   function handleCellKeyDown(event: CellKeyDownEvent<GlobalVariable>) {
     const keyboardEvent = event.event as KeyboardEvent | undefined;
     if (!keyboardEvent) return;
+
+    // Actions own their activation keys and must not edit or select the row.
+    if (event.column?.getColId() === "actions") return;
 
     // Let AG Grid / the checkbox handle Space when focus is already on it.
     if (
@@ -251,6 +386,8 @@ export default function GlobalVariablesPage() {
       keyboardEvent.preventDefault();
       keyboardEvent.stopPropagation();
       if (event.data) {
+        if (!canMutateVariable(event.data, "write", permissionState, can))
+          return;
         rememberFocusedCell(event.rowIndex, event.column?.getColId());
         initialData.current = event.data;
         setOpenModal(true);
@@ -261,69 +398,76 @@ export default function GlobalVariablesPage() {
     // Space toggles row selection (checkbox) without opening the edit modal.
     // Scoped to this page via onCellKeyDown — other tables are unchanged.
     if (keyboardEvent.key === " " || keyboardEvent.key === "Spacebar") {
-      keyboardEvent.preventDefault();
-      keyboardEvent.stopPropagation();
-      const select = !event.node.isSelected();
-      event.node.setSelected(select, false);
-      // TableOptions.hasSelection is read at render time from the grid API, so
-      // sync React state so the delete control updates immediately.
-      setSelectedRows(event.api.getSelectedRows().map((row) => row.name));
+      consumeVariableSelectionSpace(
+        keyboardEvent,
+        canMutateVariable(event.data, "delete", permissionState, can),
+        () => {
+          const select = !event.node.isSelected();
+          event.node.setSelected(select, false);
+          // TableOptions.hasSelection is read at render time from the grid API,
+          // so sync React state so the delete control updates immediately.
+          setSelectedRows(event.api.getSelectedRows().map((row) => row.id));
+        },
+      );
     }
   }
 
   return (
     <div className="flex h-full w-full flex-col justify-between gap-6">
-      <div className="flex w-full items-start justify-between gap-6">
-        <div className="flex min-w-0 flex-1 flex-col">
-          <h2
-            className="flex items-center text-lg font-semibold tracking-tight"
-            data-testid="settings_menu_header"
-          >
-            {t("globalVars.pageTitle")}
-            <ForwardedIconComponent
-              name="Globe"
-              className="ml-2 h-5 w-5 text-primary"
-            />
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            {t("globalVars.pageDescription")}
-          </p>
-        </div>
-        <div className="flex flex-shrink-0 items-center gap-2 pr-1">
-          <GlobalVariableModal asChild>
-            <Button data-testid="api-key-button-store" variant="primary">
-              <IconComponent name="Plus" className="w-4" />
-              {t("globalVars.addNew")}
-            </Button>
-          </GlobalVariableModal>
-        </div>
-      </div>
+      <SettingsPageHeader
+        title={t("globalVars.pageTitle")}
+        description={t("globalVars.pageDescription")}
+      >
+        <GlobalVariableModal asChild>
+          <Button data-testid="api-key-button-store" size="sm">
+            <IconComponent name="Plus" className="w-4" />
+            {t("globalVars.addNew")}
+          </Button>
+        </GlobalVariableModal>
+      </SettingsPageHeader>
 
       <div className="flex h-full w-full flex-col justify-between">
-        <TableComponent
-          ref={gridRef}
-          key={"globalVariables"}
-          overlayNoRowsTemplate={t("globalVars.noDataAvailable")}
-          onSelectionChanged={(event: SelectionChangedEvent) => {
-            setSelectedRows(event.api.getSelectedRows().map((row) => row.name));
-          }}
-          rowSelection="multiple"
-          onRowClicked={updateVariables}
-          onCellKeyDown={handleCellKeyDown}
-          onCellFocused={(event) => {
-            if (event.rowIndex == null) return;
-            const colId =
-              typeof event.column === "string"
-                ? event.column
-                : event.column?.getColId();
-            rememberFocusedCell(event.rowIndex, colId);
-          }}
-          suppressRowClickSelection={true}
-          pagination={true}
-          columnDefs={colDefs}
-          rowData={validGlobalVariables ?? []}
-          onDelete={removeVariables}
-        />
+        {permissionsLoading ? (
+          <div
+            role="status"
+            className="flex h-full min-h-72 w-full items-center justify-center rounded-md border"
+          >
+            <Loading
+              aria-label={t("common.loading", "Loading")}
+              className="h-6 w-6 text-primary"
+            />
+          </div>
+        ) : (
+          <TableComponent
+            ref={gridRef}
+            key={"globalVariables"}
+            overlayNoRowsTemplate={t("globalVars.noDataAvailable")}
+            onSelectionChanged={(event: SelectionChangedEvent) => {
+              setSelectedRows(event.api.getSelectedRows().map((row) => row.id));
+            }}
+            rowSelection="multiple"
+            isRowSelectable={(row) =>
+              Boolean(
+                canMutateVariable(row.data, "delete", permissionState, can),
+              )
+            }
+            onRowClicked={updateVariables}
+            onCellKeyDown={handleCellKeyDown}
+            onCellFocused={(event) => {
+              if (event.rowIndex == null) return;
+              const colId =
+                typeof event.column === "string"
+                  ? event.column
+                  : event.column?.getColId();
+              rememberFocusedCell(event.rowIndex, colId);
+            }}
+            suppressRowClickSelection={true}
+            pagination={true}
+            columnDefs={colDefs}
+            rowData={validGlobalVariables ?? []}
+            onDelete={removeVariables}
+          />
+        )}
         {initialData.current && (
           <GlobalVariableModal
             key={initialData.current.id}

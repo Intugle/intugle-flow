@@ -41,6 +41,16 @@ def test_compute_virtual_flow_id_differs_per_user():
     assert result_a != result_b
 
 
+def test_compute_virtual_flow_id_separates_user_and_client_identity_domains():
+    shared_identifier = uuid.uuid4()
+    flow_id = uuid.uuid4()
+
+    user_namespace = compute_virtual_flow_id(shared_identifier, flow_id, principal_type="user")
+    client_namespace = compute_virtual_flow_id(shared_identifier, flow_id, principal_type="client")
+
+    assert user_namespace != client_namespace
+
+
 def test_compute_virtual_flow_id_differs_per_flow():
     """Same user produces different virtual flow_ids for different flows."""
     user_id = uuid.uuid4()
@@ -113,7 +123,7 @@ async def test_update_shared_message_requires_auth(client: AsyncClient):
 async def shared_messages_setup(active_user):
     """Create test messages with a virtual flow_id scoped to active_user."""
     source_flow_id = uuid.uuid4()
-    virtual_flow_id = compute_virtual_flow_id(active_user.id, source_flow_id)
+    virtual_flow_id = compute_virtual_flow_id(active_user.id, source_flow_id, principal_type="user")
     base_timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     async with session_scope() as session:
@@ -161,6 +171,50 @@ async def test_get_shared_sessions_returns_user_sessions(client: AsyncClient, lo
     assert isinstance(sessions, list)
     assert "test-session-1" in sessions
     assert "test-session-2" in sessions
+
+
+@pytest.mark.usefixtures("active_user")
+@pytest.mark.parametrize(
+    ("params", "expected_range"),
+    [
+        ({}, range(249, 149, -1)),
+        ({"limit": 1000}, range(249, 49, -1)),
+        ({"limit": 10, "offset": 100}, range(149, 139, -1)),
+    ],
+    ids=["default_cap", "clamped_to_max", "offset"],
+)
+async def test_get_shared_sessions_is_bounded_and_newest_first(
+    client: AsyncClient, logged_in_headers, active_user, params, expected_range
+):
+    """Shared session lists are capped, ordered by latest message and pageable (issue #15463)."""
+    source_flow_id = uuid.uuid4()
+    virtual_flow_id = compute_virtual_flow_id(active_user.id, source_flow_id, principal_type="user")
+    base_timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with session_scope() as session:
+        session.add_all(
+            MessageTable(
+                text="m",
+                sender="User",
+                sender_name="User",
+                session_id=f"s-{i:03d}",
+                flow_id=virtual_flow_id,
+                category="message",
+                files=[],
+                properties={},
+                content_blocks=[],
+                timestamp=base_timestamp + timedelta(minutes=i),
+            )
+            for i in range(250)
+        )
+
+    response = await client.get(
+        "api/v1/monitor/messages/shared/sessions",
+        headers=logged_in_headers,
+        params={"source_flow_id": str(source_flow_id), **params},
+    )
+
+    assert response.status_code == status.HTTP_200_OK, response.text
+    assert response.json() == [f"s-{i:03d}" for i in expected_range]
 
 
 @pytest.mark.usefixtures("active_user")

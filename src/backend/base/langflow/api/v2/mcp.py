@@ -6,10 +6,12 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends, HTTPException, UploadFile
 from lfx.base.agents.utils import safe_cache_get, safe_cache_set
 from lfx.base.mcp.util import update_tools
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from langflow.api.utils import CurrentActiveUser, DbSession
+from langflow.api.utils.mcp.discovery import discovery_clients, run_server_checks
 from langflow.api.v2.files import (
     MCP_SERVERS_FILE,
     download_file,
@@ -20,13 +22,21 @@ from langflow.api.v2.files import (
 )
 from langflow.api.v2.schemas import MCPServerConfig
 from langflow.logging import logger
-from langflow.services.auth.mcp_encryption import decrypt_mcp_config, encrypt_mcp_config
+from langflow.services.auth.mcp_encryption import (
+    decrypt_mcp_config,
+    encrypt_mcp_config,
+    redact_mcp_config,
+    restore_mcp_config_secrets,
+)
 from langflow.services.database.models import MCPServer
 from langflow.services.deps import get_settings_service, get_shared_component_cache_service, get_storage_service
 from langflow.services.settings.service import SettingsService
 from langflow.services.storage.service import StorageService
 
 router = APIRouter(tags=["MCP"], prefix="/mcp")
+
+# Retry budget for the version-guarded merge-PATCH path (only same-server merges consume it).
+_MAX_UPSERT_RETRIES = 12
 
 
 def is_mcp_servers_locked(settings: object) -> bool:
@@ -39,16 +49,22 @@ def is_mcp_servers_locked(settings: object) -> bool:
     return getattr(settings, "mcp_servers_locked", False) is True
 
 
+def mcp_stdio_restricted_for_user(current_user: CurrentActiveUser, settings: object) -> bool:
+    """Whether this caller is restricted from launching a local MCP process."""
+    code_execution_restricted = (
+        getattr(settings, "allow_custom_components", True) is False
+        or getattr(settings, "custom_component_admin_only", False) is True
+        or getattr(settings, "block_code_interpreter_components", False) is True
+    )
+
+    return code_execution_restricted and getattr(current_user, "is_superuser", False) is not True
+
+
 def ensure_mcp_stdio_access(server_config: dict, current_user: CurrentActiveUser, settings: object) -> None:
     """Restrict local MCP processes when custom code execution is restricted."""
     mode = server_config.get("mode")
     is_stdio = bool(server_config.get("command")) or (isinstance(mode, str) and mode.lower() == "stdio")
-    code_execution_restricted = (
-        getattr(settings, "allow_custom_components", True) is False
-        or getattr(settings, "custom_component_admin_only", False) is True
-    )
-
-    if is_stdio and code_execution_restricted and getattr(current_user, "is_superuser", False) is not True:
+    if is_stdio and mcp_stdio_restricted_for_user(current_user, settings):
         raise HTTPException(
             status_code=403,
             detail="MCP stdio servers are restricted to administrators when custom code execution is restricted.",
@@ -255,8 +271,6 @@ async def get_servers(
     """Get the list of available servers."""
     import asyncio
 
-    from lfx.base.mcp.util import MCPStdioClient, MCPStreamableHttpClient
-
     server_list = await get_server_list(current_user, session, storage_service, settings_service)
 
     if not action_count:
@@ -266,103 +280,98 @@ async def get_servers(
     for server_config in server_list["mcpServers"].values():
         ensure_mcp_stdio_access(server_config, current_user, settings_service.settings)
 
-    # Check all of the tool counts for each server concurrently
+    # Load variables once: AsyncSession cannot be used concurrently by discovery workers.
+    request_variables = {}
+    try:
+        from langflow.services.auth import utils as auth_utils
+        from langflow.services.database.models.variable.model import Variable
+
+        # Load variables directly from database and decrypt ALL types (including CREDENTIAL)
+        stmt = select(Variable).where(Variable.user_id == current_user.id)
+        variables = list((await session.exec(stmt)).all())
+
+        # Decrypt variables based on type (following the pattern from get_all_decrypted_variables)
+        for variable in variables:
+            if variable.name and variable.value:
+                # Prior to v1.8, both Generic and Credential variables were encrypted.
+                # As such, must attempt to decrypt both types to ensure backwards-compatibility.
+                try:
+                    decrypted_value = auth_utils.decrypt_api_key(variable.value)
+                    request_variables[variable.name] = decrypted_value
+                except Exception as e:  # noqa: BLE001
+                    await logger.aerror(
+                        f"Failed to decrypt credential variable '{variable.name}': {e}. "
+                        "This credential will not be available for MCP server."
+                    )
+    except Exception as e:  # noqa: BLE001
+        await logger.awarning(f"Failed to load global variables for MCP server test: {e}")
+
     async def check_server(server_name: str) -> dict:
         server_info: dict[str, str | int | None] = {"name": server_name, "mode": None, "toolsCount": None}
-        # Create clients that we control so we can clean them up after
-        mcp_stdio_client = MCPStdioClient()
-        mcp_streamable_http_client = MCPStreamableHttpClient()
-        try:
-            # Get global variables from database for header resolution
-            request_variables = {}
+        async with discovery_clients() as (mcp_stdio_client, mcp_streamable_http_client):
             try:
-                from sqlmodel import select
-
-                from langflow.services.auth import utils as auth_utils
-                from langflow.services.database.models.variable.model import Variable
-
-                # Load variables directly from database and decrypt ALL types (including CREDENTIAL)
-                stmt = select(Variable).where(Variable.user_id == current_user.id)
-                variables = list((await session.exec(stmt)).all())
-
-                # Decrypt variables based on type (following the pattern from get_all_decrypted_variables)
-                for variable in variables:
-                    if variable.name and variable.value:
-                        # Prior to v1.8, both Generic and Credential variables were encrypted.
-                        # As such, must attempt to decrypt both types to ensure backwards-compatibility.
-                        try:
-                            decrypted_value = auth_utils.decrypt_api_key(variable.value)
-                            request_variables[variable.name] = decrypted_value
-                        except Exception as e:  # noqa: BLE001
-                            await logger.aerror(
-                                f"Failed to decrypt credential variable '{variable.name}': {e}. "
-                                "This credential will not be available for MCP server."
-                            )
+                mode, tool_list, _ = await update_tools(
+                    server_name=server_name,
+                    server_config=server_list["mcpServers"][server_name],
+                    mcp_stdio_client=mcp_stdio_client,
+                    mcp_streamable_http_client=mcp_streamable_http_client,
+                    request_variables=request_variables,
+                    # These are read straight from the variable table above, so they are the
+                    # DB-backed set the URL is allowed to resolve from.
+                    url_variables=request_variables,
+                    current_user_id=current_user.id,
+                )
+                server_info["mode"] = mode.lower()
+                server_info["toolsCount"] = len(tool_list)
+                if len(tool_list) == 0:
+                    server_info["error"] = "No tools found"
+            except ValueError as e:
+                # Configuration validation errors, invalid URLs, etc.
+                await logger.aerror(f"Configuration error for server {server_name}: {e}")
+                server_info["error"] = f"Configuration error: {e}"
+            except ConnectionError as e:
+                # Network connection and timeout issues
+                await logger.aerror(f"Connection error for server {server_name}: {e}")
+                server_info["error"] = f"Connection failed: {e}"
+            except (TimeoutError, asyncio.TimeoutError) as e:
+                # Timeout errors
+                await logger.aerror(f"Timeout error for server {server_name}: {e}")
+                server_info["error"] = "Timeout when checking server tools"
+            except OSError as e:
+                # System-level errors (process execution, file access)
+                await logger.aerror(f"System error for server {server_name}: {e}")
+                server_info["error"] = f"System error: {e}"
+            except (KeyError, TypeError) as e:
+                # Data parsing and access errors
+                await logger.aerror(f"Data error for server {server_name}: {e}")
+                server_info["error"] = f"Configuration data error: {e}"
+            except (RuntimeError, ProcessLookupError, PermissionError) as e:
+                # Runtime and process-related errors
+                await logger.aerror(f"Runtime error for server {server_name}: {e}")
+                server_info["error"] = f"Runtime error: {e}"
             except Exception as e:  # noqa: BLE001
-                await logger.awarning(f"Failed to load global variables for MCP server test: {e}")
-
-            mode, tool_list, _ = await update_tools(
-                server_name=server_name,
-                server_config=server_list["mcpServers"][server_name],
-                mcp_stdio_client=mcp_stdio_client,
-                mcp_streamable_http_client=mcp_streamable_http_client,
-                request_variables=request_variables,
-                current_user_id=current_user.id,
-            )
-            server_info["mode"] = mode.lower()
-            server_info["toolsCount"] = len(tool_list)
-            if len(tool_list) == 0:
-                server_info["error"] = "No tools found"
-        except ValueError as e:
-            # Configuration validation errors, invalid URLs, etc.
-            await logger.aerror(f"Configuration error for server {server_name}: {e}")
-            server_info["error"] = f"Configuration error: {e}"
-        except ConnectionError as e:
-            # Network connection and timeout issues
-            await logger.aerror(f"Connection error for server {server_name}: {e}")
-            server_info["error"] = f"Connection failed: {e}"
-        except (TimeoutError, asyncio.TimeoutError) as e:
-            # Timeout errors
-            await logger.aerror(f"Timeout error for server {server_name}: {e}")
-            server_info["error"] = "Timeout when checking server tools"
-        except OSError as e:
-            # System-level errors (process execution, file access)
-            await logger.aerror(f"System error for server {server_name}: {e}")
-            server_info["error"] = f"System error: {e}"
-        except (KeyError, TypeError) as e:
-            # Data parsing and access errors
-            await logger.aerror(f"Data error for server {server_name}: {e}")
-            server_info["error"] = f"Configuration data error: {e}"
-        except (RuntimeError, ProcessLookupError, PermissionError) as e:
-            # Runtime and process-related errors
-            await logger.aerror(f"Runtime error for server {server_name}: {e}")
-            server_info["error"] = f"Runtime error: {e}"
-        except Exception as e:  # noqa: BLE001
-            # Generic catch-all for other exceptions (including ExceptionGroup)
-            if hasattr(e, "exceptions") and e.exceptions:
-                # Extract the first underlying exception for a more meaningful error message
-                underlying_error = e.exceptions[0]
-                if hasattr(underlying_error, "exceptions"):
-                    await logger.aerror(
-                        f"Error checking server {server_name}: {underlying_error}, {underlying_error.exceptions}"
-                    )
-                    underlying_error = underlying_error.exceptions[0]
+                # Generic catch-all for other exceptions (including ExceptionGroup)
+                if hasattr(e, "exceptions") and e.exceptions:
+                    # Extract the first underlying exception for a more meaningful error message
+                    underlying_error = e.exceptions[0]
+                    if hasattr(underlying_error, "exceptions"):
+                        await logger.aerror(
+                            f"Error checking server {server_name}: {underlying_error}, {underlying_error.exceptions}"
+                        )
+                        underlying_error = underlying_error.exceptions[0]
+                    else:
+                        await logger.aexception(f"Error checking server {server_name}: {underlying_error}")
+                    server_info["error"] = f"Error loading server: {underlying_error}"
                 else:
-                    await logger.aexception(f"Error checking server {server_name}: {underlying_error}")
-                server_info["error"] = f"Error loading server: {underlying_error}"
-            else:
-                await logger.aexception(f"Error checking server {server_name}: {e}")
-                server_info["error"] = f"Error loading server: {e}"
-        finally:
-            # Always disconnect clients to prevent mcp-proxy process leaks
-            # These clients spawn subprocesses that need to be explicitly terminated
-            await mcp_stdio_client.disconnect()
-            await mcp_streamable_http_client.disconnect()
+                    await logger.aexception(f"Error checking server {server_name}: {e}")
+                    server_info["error"] = f"Error loading server: {e}"
         return server_info
 
-    # Run all server checks concurrently
-    tasks = [check_server(server) for server in server_list["mcpServers"]]
-    return await asyncio.gather(*tasks, return_exceptions=True)
+    return await run_server_checks(
+        list(server_list["mcpServers"]),
+        check_server,
+        timeout=settings_service.settings.mcp_server_timeout,
+    )
 
 
 @router.get("/servers/{server_name}")
@@ -374,7 +383,10 @@ async def get_server_endpoint(
     settings_service: Annotated[SettingsService, Depends(get_settings_service)],
 ):
     """Get a specific server."""
-    return await get_server(server_name, current_user, session, storage_service, settings_service)
+    server = await get_server(server_name, current_user, session, storage_service, settings_service)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found.")
+    return redact_mcp_config(server)
 
 
 def _derive_transport(config: dict) -> str | None:
@@ -401,97 +413,171 @@ def _clear_server_cache(server_name: str) -> None:
         safe_cache_set(shared_component_cache_service, "servers", servers)
 
 
+async def _persist(session, *, owns_transaction: bool) -> None:
+    """Commit when we own the transaction, otherwise just flush for the owner."""
+    if owns_transaction:
+        await session.commit()
+    else:
+        await session.flush()
+
+
+def _restore_config_secrets(server_config: dict, existing: dict | None) -> dict:
+    """Translate an invalid editor mask into an API validation error."""
+    try:
+        return restore_mcp_config_secrets(server_config, existing)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 async def update_server(
     server_name: str,
     server_config: dict,
     current_user: CurrentActiveUser,
     session: DbSession,
-    storage_service: Annotated[StorageService, Depends(get_storage_service)],
+    storage_service: Annotated[StorageService, Depends(get_storage_service)],  # noqa: ARG001
     settings_service: Annotated[SettingsService, Depends(get_settings_service)],
     *,
     check_existing: bool = False,
     delete: bool = False,
     merge_existing: bool = False,
+    owns_transaction: bool = True,
 ):
     """Create, update, or delete one MCP server row for the user.
 
-    A single-row upsert on ``(user_id, name)`` replaces the file's non-atomic
-    read-modify-write: concurrent edits to *different* servers touch different rows
-    and never contend, so no update is lost at any worker/replica count - without an
-    in-process lock. A concurrent create of the *same* name is caught by the unique
-    constraint and folded into an update.
+    Upserts a single row keyed on ``(user_id, name)`` so concurrent edits to different
+    servers never contend. A merge PATCH guards its write with the row ``version`` and
+    retries on conflict, so two concurrent PATCHes to the same server merge instead of
+    last-writer-wins; a full replace updates unconditionally. ``current_user`` is read
+    once into ``user_id`` because a later commit/rollback can expire it and re-reading it
+    would attempt IO in an async context.
+
+    ``owns_transaction=False`` is for callers that already own the transaction - notably
+    the startup reconciliation, which runs inside ``session.begin_nested()``. Committing
+    there would end the transaction the caller's context manager owns, so every later
+    statement (including this function's own trailing read) raises ``InvalidRequestError:
+    Can't operate on closed transaction inside context manager``, and it would also
+    escape any rollback the caller relies on for atomicity. Flushing instead keeps the
+    write visible to the rest of the caller's transaction while leaving commit/rollback
+    to whoever opened it.
     """
+    user_id = current_user.id
     settings = getattr(settings_service, "settings", None)
     if not delete:
         ensure_mcp_stdio_access(server_config, current_user, settings)
 
-    result = await session.exec(
-        select(MCPServer).where(MCPServer.user_id == current_user.id, MCPServer.name == server_name)
-    )
-    existing = result.first()
-
     if delete:
-        if existing is None:
-            raise HTTPException(status_code=500, detail="Server not found.")
-        await session.delete(existing)
-        await session.commit()
-        _clear_server_cache(server_name)
-        return None
-
-    if check_existing and existing is not None:
-        raise HTTPException(status_code=500, detail="Server already exists.")
-
-    if merge_existing and existing is not None:
-        # PATCH semantics: shallow-merge the new (partial) config over the existing
-        # one at the plaintext level, then re-encrypt (mirrors the file store's
-        # {**existing, **new}).
-        new_config = {**decrypt_mcp_config(existing.config or {}), **server_config}
-    else:
-        new_config = server_config
-
-    ensure_mcp_stdio_access(new_config, current_user, settings)
-    encrypted_config = encrypt_mcp_config(new_config)
-    transport = _derive_transport(new_config)
-
-    if existing is None:
-        session.add(MCPServer(user_id=current_user.id, name=server_name, config=encrypted_config, transport=transport))
-    else:
-        existing.config = encrypted_config
-        existing.transport = transport
-        existing.version += 1
-        existing.updated_at = datetime.now(timezone.utc)
-        session.add(existing)
-
-    try:
-        await session.commit()
-    except IntegrityError:
-        # A concurrent request created the same (user, name) first (we came in with
-        # existing=None). Re-apply the create/merge rules against the winning row
-        # instead of overwriting it with our pre-race config.
-        await session.rollback()
         result = await session.exec(
-            select(MCPServer).where(MCPServer.user_id == current_user.id, MCPServer.name == server_name)
+            select(MCPServer).where(MCPServer.user_id == user_id, MCPServer.name == server_name)
         )
         existing = result.first()
         if existing is None:
-            raise
-        if check_existing:
-            raise HTTPException(status_code=500, detail="Server already exists.") from None
+            raise HTTPException(status_code=404, detail="Server not found.")
+        await session.delete(existing)
+        await _persist(session, owns_transaction=owns_transaction)
+        _clear_server_cache(server_name)
+        return None
+
+    result = await session.exec(select(MCPServer).where(MCPServer.user_id == user_id, MCPServer.name == server_name))
+    existing = result.first()
+    if merge_existing and existing is None:
+        raise HTTPException(status_code=404, detail="Server not found.")
+
+    for _ in range(_MAX_UPSERT_RETRIES):
+        if check_existing and existing is not None:
+            raise HTTPException(status_code=409, detail="Server already exists.")
+
+        if existing is None:
+            resolved_config = _restore_config_secrets(server_config, None)
+            session.add(
+                MCPServer(
+                    user_id=user_id,
+                    name=server_name,
+                    config=encrypt_mcp_config(resolved_config),
+                    transport=_derive_transport(resolved_config),
+                )
+            )
+            try:
+                await _persist(session, owns_transaction=owns_transaction)
+            except IntegrityError:
+                # The expected IntegrityError here is the duplicate-name race: re-read the
+                # winner and fall through to the update path. Any other integrity failure
+                # (e.g. a bad FK) leaves no winning row, so re-raise it instead of masking
+                # it as retries that end in a misleading 409.
+                if not owns_transaction:
+                    # Recovering here needs a rollback, which on a borrowed transaction would
+                    # discard the caller's work too. Let the caller's savepoint unwind instead.
+                    raise
+                await session.rollback()
+                result = await session.exec(
+                    select(MCPServer).where(MCPServer.user_id == user_id, MCPServer.name == server_name)
+                )
+                existing = result.first()
+                if existing is None:
+                    raise
+                continue
+            break
+
         if merge_existing:
-            merged = {**decrypt_mcp_config(existing.config or {}), **server_config}
+            previous = decrypt_mcp_config(existing.config or {})
+            resolved_config = _restore_config_secrets(server_config, previous)
+            merged = {**previous, **resolved_config}
             ensure_mcp_stdio_access(merged, current_user, settings)
-            existing.config = encrypt_mcp_config(merged)
-            existing.transport = _derive_transport(merged)
-        else:
-            existing.config = encrypted_config
-            existing.transport = transport
-        existing.version += 1
-        existing.updated_at = datetime.now(timezone.utc)
-        session.add(existing)
-        await session.commit()
+            updated = await session.execute(
+                update(MCPServer)
+                .where(MCPServer.id == existing.id, MCPServer.version == existing.version)
+                .values(
+                    config=encrypt_mcp_config(merged),
+                    transport=_derive_transport(merged),
+                    version=existing.version + 1,
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            await _persist(session, owns_transaction=owns_transaction)
+            if updated.rowcount == 1:
+                break
+            # Version moved under us: expire and re-read so a concurrent delete reads as None.
+            session.expire(existing)
+            result = await session.exec(
+                select(MCPServer).where(MCPServer.user_id == user_id, MCPServer.name == server_name)
+            )
+            existing = result.first()
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Server not found.")
+            continue
+
+        # Full replace: last-writer-wins on config, but bump the version DB-side
+        # (version = version + 1) so it stays strictly monotonic even when our ORM copy
+        # is stale. An ORM `+= 1` off a stale read could reuse a version a concurrent
+        # PATCH already consumed, letting a later guarded PATCH pass its version check.
+        resolved_config = _restore_config_secrets(server_config, decrypt_mcp_config(existing.config or {}))
+        replaced = await session.execute(
+            update(MCPServer)
+            .where(MCPServer.id == existing.id)
+            .values(
+                config=encrypt_mcp_config(resolved_config),
+                transport=_derive_transport(resolved_config),
+                version=MCPServer.version + 1,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        await _persist(session, owns_transaction=owns_transaction)
+        if replaced.rowcount == 1:
+            break
+        # Row deleted under us: re-read, and a still-missing row takes the create path
+        # next iteration — the replace converges to a re-create instead of silently
+        # returning None with the write lost.
+        session.expire(existing)
+        result = await session.exec(
+            select(MCPServer).where(MCPServer.user_id == user_id, MCPServer.name == server_name)
+        )
+        existing = result.first()
+    else:
+        raise HTTPException(status_code=409, detail="MCP server was updated concurrently; please retry.")
 
     _clear_server_cache(server_name)
-    return await get_server(server_name, current_user, session, storage_service, settings_service)
+    result = await session.exec(select(MCPServer).where(MCPServer.user_id == user_id, MCPServer.name == server_name))
+    row = result.first()
+    return decrypt_mcp_config(row.config or {}) if row is not None else None
 
 
 @router.post("/servers/{server_name}")
@@ -504,13 +590,14 @@ async def add_server(
     storage_service: Annotated[StorageService, Depends(get_storage_service)],
     settings_service: Annotated[SettingsService, Depends(get_settings_service)],
 ):
+    """Create a server and return its configuration with credentials masked."""
     if is_mcp_servers_locked(settings_service.settings) and not current_user.is_superuser:
         raise HTTPException(
             status_code=403,
             detail="MCP server configuration is locked. Contact an administrator to manage external MCP servers.",
         )
 
-    return await update_server(
+    updated = await update_server(
         server_name,
         _enforce_immutable_server_name(server_name, server_config.model_dump(exclude_unset=True)),
         current_user,
@@ -519,6 +606,7 @@ async def add_server(
         settings_service,
         check_existing=True,
     )
+    return redact_mcp_config(updated)
 
 
 @router.patch("/servers/{server_name}")
@@ -531,13 +619,14 @@ async def update_server_endpoint(
     storage_service: Annotated[StorageService, Depends(get_storage_service)],
     settings_service: Annotated[SettingsService, Depends(get_settings_service)],
 ):
+    """Patch a server and return its configuration with credentials masked."""
     if is_mcp_servers_locked(settings_service.settings) and not current_user.is_superuser:
         raise HTTPException(
             status_code=403,
             detail="MCP server configuration is locked. Contact an administrator to manage external MCP servers.",
         )
 
-    return await update_server(
+    updated = await update_server(
         server_name,
         _enforce_immutable_server_name(server_name, server_config.model_dump(exclude_unset=True)),
         current_user,
@@ -546,6 +635,7 @@ async def update_server_endpoint(
         settings_service,
         merge_existing=True,
     )
+    return redact_mcp_config(updated)
 
 
 @router.delete("/servers/{server_name}")

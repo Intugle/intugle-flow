@@ -43,6 +43,8 @@ ERROR_CODES: frozenset[str] = frozenset(
         "manifest-not-found",
         "manifest-invalid",
         "manifest-unreadable",
+        "integration-identity-conflict",
+        "lfx-version-too-old",
         "field-deferred-in-this-milestone",
         # Deprecated alias of multi-bundle-unsupported; kept for one
         # milestone for log scrapers.
@@ -62,6 +64,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "version-constraint-unsatisfied",
         # Loader-specific codes
         "module-import-failed",
+        "optional-dependency-missing",
         "duplicate-component-name",
         "duplicate-distribution",
         "duplicate-inline-bundle",
@@ -225,6 +228,8 @@ class ExtensionErrorCollection:
 # ---------------------------------------------------------------------------
 
 _BRANCH_TEMPLATES: dict[str, str] = {
+    "integration-identity-conflict": "Ambiguous integration metadata: {message}",
+    "lfx-version-too-old": "Unsupported integration manifest: {message}",
     "manifest-not-found": ("No extension.json or [tool.langflow.extension] entry found in {location}."),
     "manifest-invalid": ("Invalid manifest at {location}: {message}"),
     "manifest-unreadable": ("Could not read manifest at {location}: {message}"),
@@ -260,6 +265,9 @@ _BRANCH_TEMPLATES: dict[str, str] = {
         "include this lfx package's BUNDLE_API_VERSION; refusing to load."
     ),
     "module-import-failed": ("Failed to import bundle module {location}: {message}"),
+    "optional-dependency-missing": (
+        "Manifest-less bundle module {location} was skipped because optional dependency {content!r} is not installed."
+    ),
     "duplicate-component-name": (
         "Duplicate Component class name {content!r} in bundle {location}; "
         "component class names must be unique within a bundle."

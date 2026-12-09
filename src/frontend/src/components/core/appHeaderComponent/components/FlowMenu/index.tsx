@@ -16,12 +16,15 @@ import { useIsFlowReadOnly } from "@/contexts/permissionsContext";
 import { useGetRefreshFlowsQuery } from "@/controllers/API/queries/flows/use-get-refresh-flows-query";
 import { useGetFoldersQuery } from "@/controllers/API/queries/folders/use-get-folders";
 import { useCustomNavigate } from "@/customization/hooks/use-custom-navigate";
+import { handleBlockedSave } from "@/hooks/flows/handle-blocked-save";
 import useSaveFlow from "@/hooks/flows/use-save-flow";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import useAlertStore from "@/stores/alertStore";
 import useFlowStore from "@/stores/flowStore";
 import useFlowsManagerStore from "@/stores/flowsManagerStore";
 import { useShortcutsStore } from "@/stores/shortcuts";
+import { uiLocale } from "@/utils/format-date";
+import { getProjectDisplayName } from "@/utils/project-display-name";
 import { swatchColors } from "@/utils/styleUtils";
 import { cn, getNumberFromString } from "@/utils/utils";
 
@@ -79,9 +82,15 @@ export const MenuBar = memo((): JSX.Element => {
 
   const handleSave = () => {
     if (!onFlowPage || isReadOnly) return;
-    saveFlow().then(() => {
-      setSuccessData({ title: t("flow.savedSuccessfully") });
-    });
+    saveFlow()
+      .then(() => {
+        setSuccessData({ title: t("flow.savedSuccessfully") });
+      })
+      .catch((error) => {
+        // Announcing success over a save that was never attempted is how someone
+        // walks away from a conflict believing their work is on the server.
+        handleBlockedSave(error, { announce: true });
+      });
   };
 
   const changes = useShortcutsStore((state) => state.changesSave);
@@ -127,7 +136,9 @@ export const MenuBar = memo((): JSX.Element => {
                     );
                   }}
                 >
-                  <span className="truncate">{currentFolder?.name}</span>
+                  <span className="truncate">
+                    {getProjectDisplayName(currentFolder, t)}
+                  </span>
                 </Button>
               </div>
             )}
@@ -162,7 +173,10 @@ export const MenuBar = memo((): JSX.Element => {
                 aria-hidden="true"
                 data-testid="flow_name"
               >
-                {currentFlowName || t("flow.untitledFlow")}
+                {/* Empty while the flow loads: a placeholder name flashed on every flow switch. */}
+                {currentFlowId === undefined
+                  ? ""
+                  : currentFlowName || t("flow.untitledFlow")}
               </span>
               <IconComponent
                 name="pencil"
@@ -187,7 +201,7 @@ export const MenuBar = memo((): JSX.Element => {
                         : t("flow.saveChanges")
                       : t("flow.savedHover") +
                         (updatedAt
-                          ? new Date(updatedAt).toLocaleString("en-US", {
+                          ? new Date(updatedAt).toLocaleString(uiLocale(), {
                               hour: "numeric",
                               minute: "numeric",
                             })
@@ -208,6 +222,7 @@ export const MenuBar = memo((): JSX.Element => {
                     }
                     className={cn("h-7 w-7 border-border")}
                     onClick={handleSave}
+                    aria-label={t("flow.saveFlow")}
                     data-testid="save-flow-button"
                   >
                     <IconComponent

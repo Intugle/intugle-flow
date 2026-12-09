@@ -19,12 +19,13 @@ class TestImportUtils:
     """Test the import_mod utility function."""
 
     def test_import_mod_with_module_name(self):
-        """Test importing specific attribute from a module with missing dependencies."""
-        # files_and_knowledge is an in-tree core category; KnowledgeComponent's
-        # module imports langchain_chroma / langflow, which are absent in the
-        # engine-only lfx test env, so the dynamic import fails.
-        with pytest.raises(ModuleNotFoundError, match="No module named"):
-            import_mod("KnowledgeComponent", "knowledge", "lfx.components.files_and_knowledge")
+        """Test importing a specific attribute from the knowledge module.
+
+        Knowledge imports even when no retired Chroma SDK is installed.
+        """
+        result = import_mod("KnowledgeComponent", "knowledge", "lfx.components.files_and_knowledge")
+        assert result is not None
+        assert result.__name__ == "KnowledgeComponent"
 
     def test_import_mod_without_module_name(self):
         """Test importing entire module when module_name is None."""
@@ -39,9 +40,11 @@ class TestImportUtils:
             import_mod("NonExistentComponent", "nonexistent_module", "lfx.components.helpers")
 
     def test_import_mod_attribute_not_found(self):
-        """Test error handling when module has missing dependencies."""
-        # The knowledge module can't be imported due to missing dependencies
-        with pytest.raises(ModuleNotFoundError, match="No module named"):
+        """Test error handling for a missing attribute on the knowledge module.
+
+        Missing attributes surface as AttributeError after the core module loads.
+        """
+        with pytest.raises(AttributeError, match="NonExistentComponent"):
             import_mod("NonExistentComponent", "knowledge", "lfx.components.files_and_knowledge")
 
 
@@ -90,22 +93,16 @@ class TestComponentDynamicImports:
 
     def test_category_module_dynamic_import(self):
         """Test dynamic import behavior in a lazy category module."""
-        # files_and_knowledge is an in-tree core category; KnowledgeComponent's
-        # module imports langchain_chroma / langflow, absent in the engine-only
-        # lfx test env, so accessing it raises the wrapped AttributeError.
+        # files_and_knowledge is a core category with no Chroma dependency.
         import lfx.components.files_and_knowledge as fk_components
 
         # Test that components are in __all__
         assert "KnowledgeComponent" in fk_components.__all__
         assert "KnowledgeBaseComponent" in fk_components.__all__
 
-        # Access component - this should raise AttributeError due to missing deps
-        with pytest.raises(AttributeError, match="Could not import 'KnowledgeComponent'"):
-            _ = fk_components.KnowledgeComponent
-
-        # Test that the error is properly cached - second access should also fail
-        with pytest.raises(AttributeError, match="Could not import 'KnowledgeComponent'"):
-            _ = fk_components.KnowledgeComponent
+        component = fk_components.KnowledgeComponent
+        assert component is not None
+        assert component.__name__ == "KnowledgeComponent"
 
     def test_category_module_dir(self):
         """Test __dir__ functionality for category modules."""
@@ -212,30 +209,13 @@ class TestComponentDynamicImports:
 
     def test_type_checking_imports(self):
         """Test that TYPE_CHECKING imports work correctly with dynamic loading."""
-        # This test ensures that imports in TYPE_CHECKING blocks
-        # work correctly with the dynamic import system
-        import importlib.util
-
-        # Use a core (non-bundled) category so this runs in the isolated lfx
-        # environment. FakeEmbeddingsComponent imports langchain_community at
-        # module-import time, exercising the same optional-dependency path.
         import lfx.components.langchain_utilities as langchain_utilities_components
 
-        # Components should be available for dynamic loading
         assert "FakeEmbeddingsComponent" in langchain_utilities_components.__all__
         assert "FakeEmbeddingsComponent" in langchain_utilities_components._dynamic_imports
-
-        # FakeEmbeddingsComponent imports from langchain_community at module-import
-        # time. If that package is present in this environment, the dynamic import
-        # should succeed; otherwise it should raise AttributeError wrapping the
-        # ImportError.
-        if importlib.util.find_spec("langchain_community") is not None:
-            component = langchain_utilities_components.FakeEmbeddingsComponent
-            assert component is not None
-            assert hasattr(component, "__init__")
-        else:
-            with pytest.raises(AttributeError, match=r"Could not import.*FakeEmbeddingsComponent"):
-                _ = langchain_utilities_components.FakeEmbeddingsComponent
+        component = langchain_utilities_components.FakeEmbeddingsComponent
+        embeddings = component().build_embeddings()
+        assert len(embeddings.embed_query("test")) == 5
 
 
 class TestPerformanceCharacteristics:
@@ -243,13 +223,10 @@ class TestPerformanceCharacteristics:
 
     def test_lazy_loading_performance(self):
         """Test that components can be accessed and cached properly."""
-        # files_and_knowledge: in-tree core category; KnowledgeComponent's deps
-        # (langchain_chroma / langflow) are absent in the engine-only lfx env.
+        # Core Knowledge remains importable without optional provider SDKs.
         from lfx.components import files_and_knowledge as fk_modules
 
-        # Test that we can access a component
-        with pytest.raises(AttributeError, match=r"Could not import.*KnowledgeComponent"):
-            fk_modules.KnowledgeComponent  # noqa: B018
+        assert fk_modules.KnowledgeComponent is not None
 
     def test_memory_usage_multiple_accesses(self):
         """Test memory behavior with multiple component accesses."""
@@ -302,10 +279,9 @@ class TestSpecialCases:
         """Test that the import structure maintains integrity."""
         from lfx import components
 
-        # Test that we can access nested components through the hierarchy
-        # KnowledgeComponent requires langchain_chroma / langflow, absent in bare lfx
-        with pytest.raises(AttributeError, match=r"Could not import.*KnowledgeComponent"):
-            _ = components.files_and_knowledge.KnowledgeComponent
+        # Test that we can access nested components through the hierarchy.
+        # Core Knowledge no longer needs the retired Chroma SDK.
+        assert components.files_and_knowledge.KnowledgeComponent is not None
 
         # APIRequestComponent should work now that validators is installed
         api_component = components.data.APIRequestComponent

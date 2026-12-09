@@ -104,7 +104,8 @@ async def test_credential_variable_does_not_leak_into_text_input_output():
 
 
 @pytest.mark.asyncio
-async def test_credential_variable_in_password_field_preserves_runtime_string_contract():
+@pytest.mark.parametrize("explicit_repr", [False, True])
+async def test_credential_variable_in_password_field_preserves_runtime_string_contract(explicit_repr):
     """A CREDENTIAL variable in a password field remains usable as a string.
 
     A CREDENTIAL global variable routed into a password (SecretStrInput) field
@@ -122,6 +123,8 @@ async def test_credential_variable_in_password_field_preserves_runtime_string_co
         def build_output(self) -> Message:
             self.log(self.api_key)
             self.status = self.api_key
+            if explicit_repr:
+                self.repr_value = self.api_key
             return Message(text=self.api_key)
 
     component = _PasswordFieldComponent(_user_id=str(uuid.uuid4()))
@@ -148,7 +151,7 @@ async def test_credential_variable_in_password_field_preserves_runtime_string_co
     assert _LEAKY_SECRET not in artifacts["output"]["repr"]
     assert component._output_logs["output"][0].message == "**********"
     assert component.status == "**********"
-    assert component.repr_value == "**********"
+    assert component.repr_value == ("**********" if explicit_repr else "")
 
 
 @pytest.mark.asyncio
@@ -169,15 +172,19 @@ async def test_secret_inputs_are_redacted_at_tracing_boundary_by_field_metadata(
         def build_output(self) -> str:
             return self.region
 
-    component = _TraceSecretsComponent(_user_id=str(uuid.uuid4()))
-    component.set_attributes(
-        {
-            "aws_secret_access_key": "aws-secret-sentinel",  # pragma: allowlist secret
-            "access_token": "token-secret-sentinel",  # pragma: allowlist secret
-            "token_budget": 4096,
-            "region": "us-west-2",
-        }
-    )
+    # This test exercises trace redaction, not provider credential discovery.
+    # Keep construction from starting the synchronous provider-variable bridge
+    # while pytest's event loop is already running.
+    with patch("lfx.base.models.unified_models.get_all_variables_for_provider", return_value={}):
+        component = _TraceSecretsComponent(_user_id=str(uuid.uuid4()))
+        component.set_attributes(
+            {
+                "aws_secret_access_key": "aws-secret-sentinel",  # pragma: allowlist secret
+                "access_token": "token-secret-sentinel",  # pragma: allowlist secret
+                "token_budget": 4096,
+                "region": "us-west-2",
+            }
+        )
 
     tracing_service = MagicMock()
     trace_context = MagicMock()

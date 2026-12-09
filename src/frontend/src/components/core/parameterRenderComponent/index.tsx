@@ -9,10 +9,13 @@ import TableNodeComponent from "@/components/core/parameterRenderComponent/compo
 import TabComponent from "@/components/core/parameterRenderComponent/components/tabComponent";
 import { TEXT_FIELD_TYPES } from "@/constants/constants";
 import CustomConnectionComponent from "@/customization/components/custom-connectionComponent";
+import CustomConnectionRefComponent from "@/customization/components/custom-connectionRefComponent";
 import CustomInputFileComponent from "@/customization/components/custom-input-file";
 import CustomLinkComponent from "@/customization/components/custom-linkComponent";
 import { ENABLE_INSPECTION_PANEL } from "@/customization/feature-flags";
 import type { APIClassType, InputFieldType } from "@/types/api";
+import { CONNECTION_REF_FIELD_TYPE } from "@/utils/connection-ref-gate";
+import { templateInputValues } from "@/utils/connection-scopes";
 import AccordionPromptComponent from "./components/accordionPromptComponent";
 import ActionPickerComponent from "./components/actionPickerComponent";
 import DictComponent from "./components/dictComponent";
@@ -48,6 +51,7 @@ export function ParameterRenderComponent({
   placeholder,
   isToolMode,
   nodeInformationMetadata,
+  ariaLabelledBy,
 }: {
   handleOnNewValue:
     | handleOnNewValueType
@@ -65,6 +69,7 @@ export function ParameterRenderComponent({
   placeholder?: string;
   isToolMode?: boolean;
   nodeInformationMetadata?: NodeInfoType;
+  ariaLabelledBy?: string;
 }) {
   const { t } = useTranslation();
   const id = (
@@ -92,6 +97,7 @@ export function ParameterRenderComponent({
       hasRefreshButton: templateData.refresh_button,
       showParameter,
       inspectionPanel,
+      ariaLabelledBy,
     };
 
     if (TEXT_FIELD_TYPES.includes(templateData.type ?? "")) {
@@ -269,6 +275,8 @@ export function ParameterRenderComponent({
             sliderButtons={templateData?.slider_buttons}
             sliderButtonsOptions={templateData?.slider_buttons_options}
             sliderInput={templateData?.slider_input}
+            valueInverted={templateData?.value_inverted}
+            sliderColor={templateData?.slider_color}
             id={`slider_${id}`}
           />
         );
@@ -327,6 +335,21 @@ export function ParameterRenderComponent({
           />
         );
       }
+      case CONNECTION_REF_FIELD_TYPE:
+        return (
+          <CustomConnectionRefComponent
+            {...baseInputProps}
+            id={`connectionref_${id}`}
+            value={typeof templateValue === "string" ? templateValue : ""}
+            provider={templateData?.provider}
+            requiredScopes={templateData?.required_scopes ?? []}
+            conditionalScopes={templateData?.conditional_scopes ?? []}
+            inputValues={templateInputValues(nodeClass?.template)}
+            capabilities={templateData?.capabilities ?? []}
+            identityKind={templateData?.identity_kind}
+            ownershipMode={templateData?.ownership_mode}
+          />
+        );
       case "tab":
         return (
           <TabComponent
@@ -385,5 +408,13 @@ export function ParameterRenderComponent({
     }
   };
 
+  // No wrapping role="group" here: a screen reader announces a group's own
+  // name on entry, then the focused control's name right after — since
+  // every widget that actually applies ariaLabelledBy composes the same
+  // field label into its own accessible name, a wrapper would double up
+  // ("Model Name" from the group, then "Model Name gpt-4" from the
+  // combobox). Widgets that don't yet apply it themselves get nothing from
+  // wrapping either way — role="group" doesn't propagate a name to a
+  // focused descendant control, only to the group boundary itself.
   return renderComponent();
 }

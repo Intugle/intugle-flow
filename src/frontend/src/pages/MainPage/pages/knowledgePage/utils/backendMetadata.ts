@@ -3,17 +3,19 @@ import type { KnowledgeBaseInfo } from "@/controllers/API/queries/knowledge-base
 /**
  * Display labels for the backends actually exposed in the UI.
  *
- * Stubbed backends (mongodb / astra / postgres) are intentionally
- * absent; if a legacy KB row carries one of those values the helper
- * falls back to the raw identifier so it's still visible.
+ * Stubbed backends (mongodb / astra) are intentionally absent; if a legacy
+ * KB row carries one of those values the helper falls back to the raw
+ * identifier so it's still visible.
  *
  * Note: the DB always stores ``backend_type = "chroma"`` for both local
  * and cloud Chroma. Pass ``backendConfig`` so the label can distinguish
  * them via ``backend_config["mode"]``.
  */
 const BACKEND_LABELS: Record<string, string> = {
-  chroma: "Chroma Local",
+  sqlite: "SQLite Local",
+  chroma: "Chroma Local (migration required)",
   opensearch: "OpenSearch",
+  postgres: "Postgres pgvector",
 };
 
 export const getKnowledgeBaseBackendLabel = (
@@ -21,16 +23,16 @@ export const getKnowledgeBaseBackendLabel = (
   backendConfig?: Record<string, unknown>,
 ): string => {
   if (backendType === "chroma" && backendConfig?.["mode"] === "cloud") {
-    return "Chroma Cloud";
+    return "Chroma Cloud (migration required)";
   }
-  const normalized = backendType || "chroma";
+  const normalized = backendType || "sqlite";
   return BACKEND_LABELS[normalized] || normalized;
 };
 
 export const getKnowledgeBaseBackendTarget = (
   knowledgeBase: Pick<KnowledgeBaseInfo, "backend_type" | "backend_config">,
 ): string | null => {
-  const backendType = knowledgeBase.backend_type || "chroma";
+  const backendType = knowledgeBase.backend_type || "sqlite";
   const backendConfig = knowledgeBase.backend_config || {};
 
   if (backendType === "chroma" && backendConfig["mode"] === "cloud") {
@@ -38,15 +40,19 @@ export const getKnowledgeBaseBackendTarget = (
     return typeof database === "string" && database ? database : "Chroma Cloud";
   }
 
-  if (backendType === "chroma") {
-    return "Stored locally in Intugle Flow";
-  }
+  if (backendType === "chroma") return "Migration required";
+  if (backendType === "sqlite") return "Stored locally in Intugle Flow";
 
   if (backendType === "opensearch") {
     const indexName = backendConfig.index_name;
     if (typeof indexName === "string") {
       return indexName;
     }
+  }
+
+  if (backendType === "postgres") {
+    // pgVector is env-configured; the collection is always the KB name.
+    return "Postgres (pgvector)";
   }
 
   return null;

@@ -322,7 +322,10 @@ export function FlowInsightsContent({
   }: RenderGroupedSessionType) {
     if (groupedRows.length === 0 && !isLoading) {
       return (
-        <div className="flex h-full w-full items-center justify-center rounded-md border">
+        <div
+          className="flex h-full w-full items-center justify-center rounded-md border"
+          data-testid="traces-empty-state"
+        >
           <Alert variant="default" className="w-fit">
             <IconComponent
               name="AlertCircle"
@@ -450,6 +453,7 @@ export function FlowInsightsContent({
                 variant="ghost"
                 className="h-8 w-8 p-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
                 aria-label={t("trace.clearAll")}
+                data-testid="traces-delete-all-button"
                 onClick={(e) => {
                   (e.currentTarget as HTMLButtonElement).blur();
                   setClearConfirmOpen(true);
@@ -497,6 +501,7 @@ export function FlowInsightsContent({
               size="icon"
               onClick={() => refetch()}
               aria-label={t("trace.reload")}
+              data-testid="traces-refresh-button"
             >
               <IconComponent name="RefreshCcw" className="h-4 w-4" />
             </Button>

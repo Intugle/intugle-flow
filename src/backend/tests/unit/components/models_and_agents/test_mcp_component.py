@@ -5,14 +5,19 @@ This test suite validates the MCP component functionality using real MCP servers
 - HTTP/SSE servers (streamable HTTP mode) - provides various tools
 """
 
+import re
 import shutil
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langflow.services.deps import get_settings_service
 from lfx.base.mcp.util import MCPSessionManager, MCPStdioClient, MCPStreamableHttpClient
 from lfx.components.models_and_agents.mcp_component import MCPToolsComponent
 from lfx.inputs.inputs import BoolInput, MessageTextInput, NestedDictInput
 from lfx.schema.json_schema import create_input_schema_from_json_schema
+from lfx.services.shared_component_cache.service import SharedComponentCacheService
 
 from tests.base import ComponentTestBaseWithoutClient, VersionComponentMapping
 
@@ -41,6 +46,13 @@ class TestMCPToolsComponent(ComponentTestBaseWithoutClient):
     def file_names_mapping(self) -> list[VersionComponentMapping]:
         """Return the file names mapping for different versions."""
         return []
+
+    @pytest.fixture
+    def skipped_outputs(self):
+        return {
+            "component_as_tool": "needs a database user and starts the MCP server in default_kwargs",
+            "response": "calls a tool on the MCP server in default_kwargs",
+        }
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(not shutil.which("npx"), reason="Node.js not available")
@@ -120,12 +132,16 @@ class TestMCPToolsComponentSchemaHandling:
 
     def test_build_tool_kwargs_omits_blank_optional_values(self, component):
         args_schema = create_input_schema_from_json_schema(self._browser_use_schema())
-        component.task = "Open docs homepage"
-        component.model = ""
-        component.profile_id = ""
-        component.keep_alive = False
-        component.output_schema = {}
-        component.proxy_country = ""
+        component.set_attributes(
+            {
+                "task": "Open docs homepage",
+                "model": "",
+                "profile_id": "",
+                "keep_alive": False,
+                "output_schema": {},
+                "proxy_country": "",
+            }
+        )
 
         kwargs = component._build_tool_kwargs(args_schema)
 
@@ -625,7 +641,7 @@ class TestMCPComponentConfigPriority:
             patch("lfx.components.models_and_agents.mcp_component.session_scope"),
             patch.object(component.stdio_client, "connect_to_server") as mock_connect,
         ):
-            mock_get_user.return_value = MagicMock(id="test_user_123")
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=True)
             mock_get_server.return_value = db_config
             mock_connect.return_value = []
 
@@ -661,7 +677,7 @@ class TestMCPComponentConfigPriority:
             patch("lfx.components.models_and_agents.mcp_component.session_scope"),
             patch.object(component.stdio_client, "connect_to_server") as mock_connect,
         ):
-            mock_get_user.return_value = MagicMock(id="test_user_123")
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=True)
             mock_get_server.return_value = db_config
             mock_connect.return_value = []
 
@@ -691,7 +707,7 @@ class TestMCPComponentConfigPriority:
             patch("lfx.components.models_and_agents.mcp_component.session_scope"),
             patch.object(component.stdio_client, "connect_to_server") as mock_connect,
         ):
-            mock_get_user.return_value = MagicMock(id="test_user_123")
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=True)
             # Database returns None (server not found)
             mock_get_server.return_value = None
             mock_connect.return_value = []
@@ -704,6 +720,102 @@ class TestMCPComponentConfigPriority:
 
             # Connect should be called with value config as fallback
             mock_connect.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_missing_named_server_fails_with_actionable_error(self, component):
+        """A portable flow must identify the server registration required on the target."""
+        component.mcp_server = {"name": "production_server"}
+        component._user_id = "test_user_123"
+
+        with (
+            patch("langflow.api.v2.mcp.get_server") as mock_get_server,
+            patch("langflow.services.database.models.user.crud.get_user_by_id") as mock_get_user,
+            patch("lfx.components.models_and_agents.mcp_component.session_scope"),
+            patch("lfx.components.models_and_agents.mcp_component.update_tools") as mock_update_tools,
+        ):
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=True)
+            mock_get_server.return_value = None
+
+            with pytest.raises(
+                ValueError,
+                match=re.escape(
+                    "MCP server 'production_server' is not configured. "
+                    "Add a server with this name in Settings > MCP Servers before running this flow."
+                ),
+            ):
+                await component.update_tool_list()
+
+            mock_update_tools.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_value_config_respects_code_execution_lockdown(self, component, monkeypatch):
+        """An imported stdio config cannot bypass the non-admin process policy."""
+        component.mcp_server = {
+            "name": "embedded_stdio",
+            "config": {"command": "uvx", "args": ["mcp-server-fetch"]},
+        }
+        component._user_id = "test_user_123"
+        settings = get_settings_service().settings
+        monkeypatch.setattr(settings, "allow_custom_components", True)
+        monkeypatch.setattr(settings, "custom_component_admin_only", True)
+        monkeypatch.setattr(settings, "block_code_interpreter_components", False)
+
+        with (
+            patch("langflow.api.v2.mcp.get_server") as mock_get_server,
+            patch("langflow.services.database.models.user.crud.get_user_by_id") as mock_get_user,
+            patch("lfx.components.models_and_agents.mcp_component.session_scope"),
+            patch.object(component.stdio_client, "connect_to_server") as mock_connect,
+        ):
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=False)
+            mock_get_server.return_value = None
+
+            with pytest.raises(ValueError, match="restricted to administrators"):
+                await component.update_tool_list()
+
+            mock_connect.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cached_stdio_config_rechecks_code_execution_lockdown(self, component, monkeypatch):
+        """A cached stdio tool list must not outlive a newly enabled lockdown."""
+        server_name = "embedded_stdio"
+        server_config = {"command": "uvx", "args": ["mcp-server-fetch"]}
+        cached_tool = SimpleNamespace(name="cached-tool")
+        component.mcp_server = {"name": server_name, "config": server_config}
+        component._user_id = "test_user_123"
+        component._vertex = SimpleNamespace(graph=SimpleNamespace(session_id="test-session"))
+        component.use_cache = True
+
+        cache_key = component._mcp_servers_cache_key(server_name, server_config)
+        servers_cache = {
+            cache_key: {
+                "tools": [cached_tool],
+                "tool_cache": {"cached-tool": cached_tool},
+                "config": server_config,
+            }
+        }
+        monkeypatch.setattr(
+            "lfx.components.models_and_agents.mcp_component.safe_cache_get",
+            lambda _cache, key, default=None: servers_cache if key == "servers" else default,
+        )
+
+        settings = get_settings_service().settings
+        monkeypatch.setattr(settings, "allow_custom_components", True)
+        monkeypatch.setattr(settings, "custom_component_admin_only", True)
+        monkeypatch.setattr(settings, "block_code_interpreter_components", False)
+
+        with (
+            patch("langflow.api.v2.mcp.get_server") as mock_get_server,
+            patch("langflow.services.database.models.user.crud.get_user_by_id") as mock_get_user,
+            patch("lfx.components.models_and_agents.mcp_component.session_scope"),
+            patch.object(component.stdio_client, "connect_to_server") as mock_connect,
+        ):
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=False)
+
+            with pytest.raises(ValueError, match="restricted to administrators"):
+                await component.update_tool_list()
+
+            mock_get_server.assert_not_called()
+            mock_connect.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_unsafe_value_config_is_rejected_when_not_in_database(self, component):
@@ -720,7 +832,7 @@ class TestMCPComponentConfigPriority:
             patch("lfx.components.models_and_agents.mcp_component.session_scope"),
             patch.object(component.stdio_client, "connect_to_server") as mock_connect,
         ):
-            mock_get_user.return_value = MagicMock(id="test_user_123")
+            mock_get_user.return_value = SimpleNamespace(id="test_user_123", is_superuser=True)
             mock_get_server.return_value = None
 
             with pytest.raises(ValueError, match="Command 'curl' is not allowed"):
@@ -746,7 +858,7 @@ class TestMCPComponentConfigPriority:
             patch("lfx.components.models_and_agents.mcp_component.session_scope"),
             patch.object(component.stdio_client, "connect_to_server") as mock_connect,
         ):
-            mock_get_user.return_value = MagicMock(id="api_user_456")
+            mock_get_user.return_value = SimpleNamespace(id="api_user_456", is_superuser=True)
             # Database returns None (server not in database yet)
             mock_get_server.return_value = None
             mock_connect.return_value = []
@@ -948,6 +1060,221 @@ class TestMCPComponentConfigPriority:
             mock_update_tools.assert_not_called()
 
 
+class TestMCPComponentGlobalVariableResolution:
+    """Header global variables must resolve even when a request overrides some of them.
+
+    Regression coverage for #14602: loading global variables from the database was
+    skipped whenever the request carried any override, so a header bound to a
+    non-overridden variable was sent upstream with the literal variable name as its
+    value instead of the stored secret.
+    """
+
+    USER_ID = "11111111-1111-1111-1111-111111111111"
+    SERVER_CONFIG = {
+        "url": "https://echo.invalid/mcp",
+        "headers": {"X-Auth1": "AUTH-VAR1", "X-Auth2": "AUTH-VAR2"},
+    }
+    DB_VARIABLES = {"AUTH-VAR1": "var1-placeholder", "AUTH-VAR2": "my-api-key"}
+
+    async def _run(self, context_variables, server_config=None):
+        """Drive update_tool_list and return (request_variables passed on, variable_service)."""
+        component = MCPToolsComponent()
+        component.mcp_server = "test_server"
+        component._user_id = self.USER_ID
+        if context_variables is not None:
+            # ``graph`` is a read-only property backed by ``_vertex.graph``.
+            component._vertex = SimpleNamespace(graph=SimpleNamespace(context={"request_variables": context_variables}))
+
+        variable_service = MagicMock()
+        variable_service.get_all_decrypted_variables = AsyncMock(return_value=dict(self.DB_VARIABLES))
+
+        with (
+            patch(
+                "langflow.api.v2.mcp.get_server",
+                new=AsyncMock(return_value=dict(server_config if server_config is not None else self.SERVER_CONFIG)),
+            ),
+            patch(
+                "langflow.services.database.models.user.crud.get_user_by_id",
+                new=AsyncMock(return_value=MagicMock(id=self.USER_ID)),
+            ),
+            patch("lfx.components.models_and_agents.mcp_component.session_scope"),
+            patch("lfx.services.deps.get_variable_service", return_value=variable_service),
+            patch(
+                "lfx.components.models_and_agents.mcp_component.update_tools",
+                new=AsyncMock(return_value=("Streamable_HTTP", [], {})),
+            ) as mock_update_tools,
+        ):
+            await component.update_tool_list()
+
+        return mock_update_tools.call_args.kwargs["request_variables"], variable_service
+
+    @pytest.mark.asyncio
+    async def test_database_variables_loaded_without_request_override(self):
+        """Baseline: with no per-request override every global variable is loaded."""
+        resolved, _ = await self._run(None)
+
+        assert resolved == self.DB_VARIABLES
+
+    @pytest.mark.asyncio
+    async def test_request_override_merges_with_database_variables(self):
+        """A partial override must not suppress the database load for other variables."""
+        resolved, _ = await self._run({"AUTH-VAR1": "my-session-api-key"})
+
+        assert resolved == {"AUTH-VAR1": "my-session-api-key", "AUTH-VAR2": "my-api-key"}
+
+    @pytest.mark.asyncio
+    async def test_non_overridden_header_resolves_to_stored_value(self):
+        """The variable name must never reach the upstream server as a header value."""
+        from lfx.base.mcp.util import _process_headers
+
+        resolved, _ = await self._run({"AUTH-VAR1": "my-session-api-key"})
+        headers = _process_headers(dict(self.SERVER_CONFIG["headers"]), resolved)
+
+        assert headers == {"x-auth1": "my-session-api-key", "x-auth2": "my-api-key"}
+
+    @pytest.mark.asyncio
+    async def test_no_database_query_when_config_has_no_headers(self):
+        """The load stays skipped for header-less servers, preserving the fast path."""
+        _, variable_service = await self._run(None, server_config={"url": "https://echo.invalid/mcp"})
+
+        variable_service.get_all_decrypted_variables.assert_not_called()
+
+
+class TestMCPComponentHeaderOverrideWriteBack:
+    """Component header overrides apply to discovery only, never to the saved server config.
+
+    ``update_tool_list`` returns the server config that ``update_build_config`` writes back
+    to ``mcp_server.value``. When the server has no database config (an imported flow, or
+    LFX standalone) that inline config is the only source, so a component override merged
+    into it would replace the inline header for good: clearing the override later would
+    leave the override value in place.
+    """
+
+    USER_ID = "11111111-1111-1111-1111-111111111111"
+    SERVER_NAME = "inline_server"
+    INLINE_HEADERS = {"Authorization": "Bearer inline", "X-Tenant": "inline-tenant"}
+    OVERRIDE_HEADERS = [
+        {"key": "Authorization", "value": "Bearer override"},
+        {"key": "X-Extra", "value": "component-only"},
+    ]
+
+    def _server_value(self):
+        return {
+            "name": self.SERVER_NAME,
+            "config": {"url": "https://echo.invalid/mcp", "headers": dict(self.INLINE_HEADERS)},
+        }
+
+    @staticmethod
+    def _build_config(server_value):
+        return {
+            "mcp_server": {"value": server_value},
+            "tool": {"show": True, "options": [], "value": "", "placeholder": ""},
+            "tool_placeholder": {"tool_mode": False},
+            "tools_metadata": {"show": False},
+        }
+
+    @contextmanager
+    def _discovery(self):
+        """Stub the database and the MCP round-trip; yield the headers each discovery used."""
+        discovered_headers: list[dict] = []
+
+        async def fake_update_tools(**kwargs):
+            # Snapshot at call time so a later in-place edit of the config cannot hide a leak.
+            discovered_headers.append(dict(kwargs["server_config"].get("headers") or {}))
+            return "Streamable_HTTP", [], {}
+
+        with (
+            # No database config: the inline config in ``mcp_server.value`` is the only source.
+            patch("langflow.api.v2.mcp.get_server", new=AsyncMock(return_value=None)),
+            patch(
+                "langflow.services.database.models.user.crud.get_user_by_id",
+                new=AsyncMock(return_value=SimpleNamespace(id=self.USER_ID, is_superuser=True)),
+            ),
+            patch("lfx.components.models_and_agents.mcp_component.session_scope"),
+            patch("lfx.components.models_and_agents.mcp_component.update_tools", new=fake_update_tools),
+        ):
+            yield discovered_headers
+
+    @pytest.mark.asyncio
+    async def test_override_is_used_for_discovery_but_not_returned(self):
+        component = MCPToolsComponent()
+        component._user_id = self.USER_ID
+        component.mcp_server = self._server_value()
+        component.headers = self.OVERRIDE_HEADERS
+
+        with self._discovery() as discovered_headers:
+            _tools, server_info = await component.update_tool_list()
+
+        assert discovered_headers == [
+            {"Authorization": "Bearer override", "X-Tenant": "inline-tenant", "X-Extra": "component-only"}
+        ]
+        assert server_info["name"] == self.SERVER_NAME
+        assert server_info["config"]["headers"] == self.INLINE_HEADERS
+        # The inline config held by the component must not be edited in place either.
+        assert component.mcp_server["config"]["headers"] == self.INLINE_HEADERS
+
+    @pytest.mark.asyncio
+    async def test_clearing_override_restores_inline_header(self):
+        component = MCPToolsComponent()
+        component._user_id = self.USER_ID
+        component.mcp_server = self._server_value()
+        component.headers = self.OVERRIDE_HEADERS
+
+        with self._discovery() as discovered_headers:
+            _tools, server_info = await component.update_tool_list()
+            # The flow saves the returned value, then the user clears the override.
+            component.mcp_server = server_info
+            component.headers = []
+            _tools, server_info = await component.update_tool_list()
+
+        assert discovered_headers[0]["Authorization"] == "Bearer override"
+        assert discovered_headers[1] == self.INLINE_HEADERS
+        assert server_info["config"]["headers"] == self.INLINE_HEADERS
+
+    @pytest.mark.asyncio
+    async def test_build_config_write_back_keeps_inline_header(self):
+        component = MCPToolsComponent()
+        component._user_id = self.USER_ID
+        component.use_cache = False
+        component.headers = self.OVERRIDE_HEADERS
+        server_value = self._server_value()
+
+        with self._discovery() as discovered_headers:
+            build_config = await component.update_build_config(
+                self._build_config(server_value), server_value, "mcp_server"
+            )
+
+        assert discovered_headers[0]["Authorization"] == "Bearer override"
+        assert build_config["mcp_server"]["value"]["name"] == self.SERVER_NAME
+        assert build_config["mcp_server"]["value"]["config"]["headers"] == self.INLINE_HEADERS
+
+    @pytest.mark.asyncio
+    async def test_shared_cache_entry_keeps_inline_header(self, monkeypatch):
+        cache = SharedComponentCacheService()
+        monkeypatch.setattr(
+            "lfx.custom.custom_component.component_with_cache.get_shared_component_cache_service",
+            lambda: cache,
+        )
+        component = MCPToolsComponent()
+        component._user_id = self.USER_ID
+        # Give the shared cache a full caller scope, a user and a Langflow session.
+        component._vertex = SimpleNamespace(
+            graph=SimpleNamespace(session_id="session-1", flow_id="flow-1", context={}, user_id=self.USER_ID)
+        )
+        component.use_cache = True
+        component.mcp_server = self._server_value()
+        component.headers = self.OVERRIDE_HEADERS
+
+        with self._discovery() as discovered_headers:
+            await component.update_tool_list()
+            # Same override, same cache key: the second call is served from the shared cache.
+            _tools, server_info = await component.update_tool_list()
+
+        assert len(discovered_headers) == 1
+        assert discovered_headers[0]["Authorization"] == "Bearer override"
+        assert server_info["config"]["headers"] == self.INLINE_HEADERS
+
+
 # ============================================================================
 # Tests for resolve_mcp_config pure function
 # ============================================================================
@@ -1030,7 +1357,7 @@ async def test_config_priority_with_fixtures(mock_db_session_with_servers):
         ),
         patch.object(component.stdio_client, "connect_to_server", return_value=[]),
     ):
-        mock_get_user.return_value = MagicMock(id="test_user")
+        mock_get_user.return_value = SimpleNamespace(id="test_user", is_superuser=True)
         mock_get_server.return_value = {"command": "uvx", "args": ["test"]}
 
         _tools, server_info = await component.update_tool_list()

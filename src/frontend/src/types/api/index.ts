@@ -206,7 +206,8 @@ export type Users = {
   username: string;
   is_active: boolean;
   is_superuser: boolean;
-  profile_image: string;
+  // UserRead.profile_image is nullable; users who never picked one get null.
+  profile_image: string | null;
   create_at: Date;
   updated_at: Date;
   optins?: {
@@ -320,8 +321,11 @@ export type MutationFunctionType = (
   mutationKey: UseMutationOptions["mutationKey"],
   // biome-ignore lint/suspicious/noExplicitAny: legacy
   mutationFn: UseMutationOptions<any, any, any>["mutationFn"],
-  // biome-ignore lint/suspicious/noExplicitAny: legacy
-  options?: Omit<UseMutationOptions<any, any>, "mutationFn" | "mutationKey">,
+  options?: Omit<
+    // biome-ignore lint/suspicious/noExplicitAny: legacy
+    UseMutationOptions<any, any, any, any>,
+    "mutationFn" | "mutationKey"
+  >,
   // biome-ignore lint/suspicious/noExplicitAny: legacy
 ) => UseMutationResult<any, any, any, any>;
 
@@ -336,14 +340,14 @@ export type useMutationFunctionType<
 > = Params extends undefined
   ? (
       options?: Omit<
-        UseMutationOptions<Data, Error>,
+        UseMutationOptions<Data, Error, Variables>,
         "mutationFn" | "mutationKey"
       >,
     ) => UseMutationResult<Data, Error, Variables>
   : (
       params: Params,
       options?: Omit<
-        UseMutationOptions<Data, Error>,
+        UseMutationOptions<Data, Error, Variables>,
         "mutationFn" | "mutationKey"
       >,
     ) => UseMutationResult<Data, Error, Variables>;

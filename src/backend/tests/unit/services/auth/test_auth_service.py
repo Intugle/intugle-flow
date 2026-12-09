@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -9,31 +11,41 @@ from uuid import UUID, uuid4
 import jwt
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import HTTPException, WebSocketException, status
-from langflow.services.auth.constants import AUTO_LOGIN_WARNING
+from fastapi import HTTPException, Request, WebSocket, WebSocketException, status
+from langflow.services.auth.constants import AUTO_LOGIN_ERROR, AUTO_LOGIN_WARNING
 from langflow.services.auth.context import (
     AUTH_METHOD_API_KEY,
+    AUTH_METHOD_AUTO_LOGIN,
+    AUTH_METHOD_EXTERNAL,
+    AUTH_METHOD_JWT,
+    AuthCredentialContext,
     clear_current_auth_context,
     get_current_auth_context,
+    set_current_auth_context,
 )
 from langflow.services.auth.exceptions import (
     InactiveUserError,
+    InvalidCredentialsError,
     InvalidTokenError,
     MissingCredentialsError,
     TokenExpiredError,
 )
 from langflow.services.auth.service import AuthService
-from langflow.services.database.models.api_key.crud import ApiKeyAuthResult
+from langflow.services.database.models.api_key.crud import ApiKeyAuthResult, hash_api_key
+from langflow.services.database.models.api_key.model import ApiKey
 from langflow.services.database.models.user.model import User
 from lfx.services.settings.auth import AuthSettings
 from lfx.services.settings.constants import DEFAULT_SUPERUSER, LEGACY_DEFAULT_SUPERUSER_PASSWORD
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 
 @pytest.fixture
 def auth_settings(tmp_path) -> AuthSettings:
     settings = AuthSettings(CONFIG_DIR=str(tmp_path))
-    settings.SECRET_KEY = SecretStr("unit-test-secret")
+    settings.SECRET_KEY = SecretStr("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")  # pragma: allowlist secret
     settings.AUTO_LOGIN = False
     settings.WEBHOOK_AUTH_ENABLE = False
     settings.ACCESS_TOKEN_EXPIRE_SECONDS = 60
@@ -159,6 +171,165 @@ async def test_authenticate_with_api_key_sets_auth_context(auth_service: AuthSer
 
 
 @pytest.mark.anyio
+async def test_inactive_user_api_key_rejection_does_not_persist_usage(
+    auth_service: AuthService,
+    tmp_path,
+    monkeypatch,
+):
+    """A rejected inactive-user credential must not record a successful API-key use."""
+    plaintext = "sk-inactive-user"  # pragma: allowlist secret
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'inactive-user-api-key.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                lambda sync_connection: SQLModel.metadata.create_all(
+                    sync_connection,
+                    tables=[User.__table__, ApiKey.__table__],
+                )
+            )
+
+        inactive_user = _dummy_user(uuid4(), active=False)
+        inactive_user.username = "inactive-api-key-user"
+        api_key = ApiKey(
+            api_key="encrypted-inactive-user",  # pragma: allowlist secret
+            api_key_hash=hash_api_key(plaintext),
+            name="inactive-user",
+            user_id=inactive_user.id,
+            created_at=datetime.now(timezone.utc),
+        )
+        async with AsyncSession(engine, expire_on_commit=False) as seed_session:
+            seed_session.add(inactive_user)
+            seed_session.add(api_key)
+            await seed_session.commit()
+            api_key_id = api_key.id
+
+        auth_service.settings.settings.disable_track_apikey_usage = False
+        monkeypatch.setattr(
+            "langflow.services.database.models.api_key.crud.get_settings_service",
+            lambda: auth_service.settings,
+        )
+
+        @asynccontextmanager
+        async def owned_auth_scope():
+            async with AsyncSession(engine, expire_on_commit=False) as auth_session:
+                try:
+                    yield auth_session
+                    await auth_session.commit()
+                except Exception:
+                    await auth_session.rollback()
+                    raise
+
+        monkeypatch.setattr(
+            "langflow.services.database.models.api_key.crud.session_scope",
+            owned_auth_scope,
+        )
+        async with AsyncSession(engine, expire_on_commit=False) as caller_session:
+            with pytest.raises(InvalidCredentialsError):
+                await auth_service.authenticate_with_credentials(
+                    token=None,
+                    api_key=plaintext,
+                    db=caller_session,
+                )
+            await caller_session.rollback()
+
+        async with AsyncSession(engine, expire_on_commit=False) as verification_session:
+            persisted_api_key = await verification_session.get(ApiKey, api_key_id)
+    finally:
+        await engine.dispose()
+
+    assert persisted_api_key is not None
+    assert persisted_api_key.total_uses == 0
+    assert persisted_api_key.last_used_at is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("token", [None, "native-token"], ids=["external-only", "native-and-external"])
+async def test_api_key_fallback_rolls_back_failed_token_and_external_state(
+    auth_service: AuthService,
+    async_session,
+    monkeypatch,
+    token,
+):
+    """API-key fallback discards state flushed by every earlier credential attempt."""
+    from sqlmodel import select
+
+    api_user = _dummy_user(uuid4())
+    api_user.username = "api-key-user"
+    plaintext = "sk-valid-fallback-key"  # pragma: allowlist secret
+    api_key = ApiKey(
+        api_key="encrypted-value",  # pragma: allowlist secret
+        api_key_hash=hash_api_key(plaintext),
+        name="fallback",
+        user_id=api_user.id,
+        created_at=datetime.now(timezone.utc),
+    )
+    async_session.add(api_user)
+    async_session.add(api_key)
+    await async_session.commit()
+    api_user_id = api_user.id
+
+    auth_service.settings.settings.disable_track_apikey_usage = False
+    monkeypatch.setattr(
+        "langflow.services.database.models.api_key.crud.get_settings_service",
+        lambda: auth_service.settings,
+    )
+
+    @asynccontextmanager
+    async def owned_auth_scope():
+        async with AsyncSession(bind=async_session.bind, expire_on_commit=False) as auth_session:
+            try:
+                yield auth_session
+                await auth_session.commit()
+            except Exception:
+                await auth_session.rollback()
+                raise
+
+    monkeypatch.setattr(
+        "langflow.services.database.models.api_key.crud.session_scope",
+        owned_auth_scope,
+    )
+
+    failed_token_user = _dummy_user(uuid4())
+    failed_token_user.username = "failed-token-user"
+    failed_external_user = _dummy_user(uuid4())
+    failed_external_user.username = "failed-external-user"
+
+    async def stage_user_then_fail(_token: str, db) -> None:
+        db.add(failed_token_user)
+        await db.flush()
+        msg = "external reconciliation failed"
+        raise RuntimeError(msg)
+
+    async def stage_user_then_decline(_token: str, db) -> None:
+        db.add(failed_external_user)
+        await db.flush()
+
+    with (
+        patch.object(auth_service, "_authenticate_with_token", new=stage_user_then_fail),
+        patch.object(auth_service, "_authenticate_with_external_token", new=stage_user_then_decline),
+    ):
+        result = await auth_service.authenticate_with_credentials(
+            token=token,
+            api_key=plaintext,
+            db=async_session,
+            external_token="external-token",  # noqa: S106
+        )
+
+    persisted_failed_token_user = (
+        await async_session.exec(select(User).where(User.id == failed_token_user.id))
+    ).first()
+    persisted_failed_external_user = (
+        await async_session.exec(select(User).where(User.id == failed_external_user.id))
+    ).first()
+    await async_session.refresh(api_key)
+
+    assert result.id == api_user_id
+    assert persisted_failed_token_user is None
+    assert persisted_failed_external_user is None
+    assert api_key.total_uses == 1
+
+
+@pytest.mark.anyio
 async def test_authenticate_with_credentials_auto_login_alone_still_rejects(
     auth_service: AuthService,
     auth_settings: AuthSettings,
@@ -252,7 +423,7 @@ async def test_auto_login_longterm_token_is_short_lived_with_refresh(
         patch("langflow.services.auth.service.get_user_by_username", new=AsyncMock(return_value=superuser)),
         patch("langflow.services.auth.service.update_user_last_login_at", new=AsyncMock()),
     ):
-        user_id, tokens = await auth_service.create_user_longterm_token(AsyncMock())
+        user_id, tokens = await auth_service.create_user_longterm_token(_login_session_db())
 
     assert user_id == superuser.id
     # A refresh token is now issued (previously None).
@@ -634,11 +805,19 @@ def test_create_user_api_key(auth_service: AuthService):
     assert claims["type"] == "api_key"
 
 
+def _login_session_db():
+    """Async execution returns a synchronous SQLAlchemy result."""
+    db = AsyncMock()
+    db.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: "registered-session")
+    db.exec.return_value = SimpleNamespace(first=lambda: _dummy_user(uuid4()))
+    return db
+
+
 @pytest.mark.anyio
 async def test_create_user_tokens(auth_service: AuthService):
     """Test creating access and refresh tokens."""
     user_id = uuid4()
-    db = AsyncMock()
+    db = _login_session_db()
 
     result = await auth_service.create_user_tokens(user_id, db, update_last_login=False)
 
@@ -661,7 +840,7 @@ async def test_create_user_tokens(auth_service: AuthService):
 async def test_create_user_tokens_updates_last_login(auth_service: AuthService):
     """Test that create_user_tokens updates last login when requested."""
     user_id = uuid4()
-    db = AsyncMock()
+    db = _login_session_db()
 
     with patch("langflow.services.auth.service.update_user_last_login_at", new=AsyncMock()) as mock_update:
         await auth_service.create_user_tokens(user_id, db, update_last_login=True)
@@ -672,11 +851,14 @@ async def test_create_user_tokens_updates_last_login(auth_service: AuthService):
 async def test_create_refresh_token_valid(auth_service: AuthService):
     """Test creating new tokens from a valid refresh token."""
     user_id = uuid4()
-    db = AsyncMock()
-    refresh_token = auth_service.create_token({"sub": str(user_id), "type": "refresh"}, timedelta(minutes=5))
+    db = _login_session_db()
+    refresh_token = (await auth_service.create_user_tokens(user_id, db))["refresh_token"]
     fake_user = _dummy_user(user_id)
 
-    with patch("langflow.services.auth.service.get_user_by_id", new=AsyncMock(return_value=fake_user)):
+    with (
+        patch("langflow.services.auth.service.get_user_by_id", new=AsyncMock(return_value=fake_user)),
+        patch("langflow.services.auth.service.register_refresh_session", new=AsyncMock(return_value=True)),
+    ):
         result = await auth_service.create_refresh_token(refresh_token, db)
 
     assert "access_token" in result
@@ -687,8 +869,8 @@ async def test_create_refresh_token_valid(auth_service: AuthService):
 async def test_create_refresh_token_user_not_found(auth_service: AuthService):
     """Test refresh token fails when user doesn't exist."""
     user_id = uuid4()
-    db = AsyncMock()
-    refresh_token = auth_service.create_token({"sub": str(user_id), "type": "refresh"}, timedelta(minutes=5))
+    db = _login_session_db()
+    refresh_token = (await auth_service.create_user_tokens(user_id, db))["refresh_token"]
 
     with (
         patch("langflow.services.auth.service.get_user_by_id", new=AsyncMock(return_value=None)),
@@ -703,8 +885,8 @@ async def test_create_refresh_token_user_not_found(auth_service: AuthService):
 async def test_create_refresh_token_inactive_user(auth_service: AuthService):
     """Test refresh token fails for inactive user."""
     user_id = uuid4()
-    db = AsyncMock()
-    refresh_token = auth_service.create_token({"sub": str(user_id), "type": "refresh"}, timedelta(minutes=5))
+    db = _login_session_db()
+    refresh_token = (await auth_service.create_user_tokens(user_id, db))["refresh_token"]
     inactive_user = _dummy_user(user_id, active=False)
 
     with (
@@ -1061,9 +1243,1150 @@ async def test_materialize_external_user_preserves_email_when_token_omits_it(
     assert profile.email == "alice2@example.com"
 
 
+@pytest.mark.anyio
+async def test_materialize_external_user_falls_back_when_username_differs_only_in_case(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    async_session,
+):
+    """An IdP username that case-collides with a local user takes the fallback name.
+
+    An exact-match availability check would pick "Alice", hit
+    ix_user_username_lower on insert, and fail that login on every attempt.
+    """
+    from langflow.services.auth.external import identity_from_claims
+    from sqlmodel import func, select
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    auth_settings.EXTERNAL_AUTH_PROVIDER = "external"
+
+    local = User(username="alice", password="hashed", is_active=True)  # noqa: S106 # pragma: allowlist secret
+    async_session.add(local)
+    await async_session.flush()
+
+    identity = identity_from_claims({"sub": "ext-subject-case", "preferred_username": "Alice"}, auth_settings)
+    user = await auth_service._materialize_external_user(identity, async_session)
+    await async_session.flush()
+
+    assert user.id != local.id
+    assert user.username.lower() != "alice"
+    same_name = select(func.count()).select_from(User).where(func.lower(User.username) == "alice")
+    assert (await async_session.exec(same_name)).one() == 1
+
+
+# =============================================================================
+# Verified external-group reconciliation
+# =============================================================================
+
+
+class _DirectoryAuthorizationStub:
+    """Authorization seam double for verified external-group reconciliation."""
+
+    def __init__(
+        self,
+        *,
+        result,
+        claim_name: str | None = "groups",
+        claim_path: tuple[str, ...] | None = None,
+        supports_incomplete: bool = True,
+    ) -> None:
+        self.external_groups_claim = AsyncMock(return_value=claim_name)
+        self.external_groups_claim_path = AsyncMock(
+            return_value=claim_path if claim_path is not None else ((claim_name,) if claim_name else None)
+        )
+        self.ingest_directory_membership_snapshot = AsyncMock(return_value=result)
+        self.directory_membership_committed = AsyncMock()
+        self.supports_incomplete_directory_membership_snapshots = AsyncMock(return_value=supports_incomplete)
+
+
+def _external_identity(claims: dict):
+    from langflow.services.auth.external import ExternalIdentity
+
+    return ExternalIdentity(
+        provider="customer-idp",
+        subject="external-subject",
+        username="external-user",
+        claims=claims,
+    )
+
+
+@pytest.mark.anyio
+async def test_external_group_reconciliation_normalizes_commits_and_audits(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True, added=2, removed=1))
+    audit = AsyncMock()
+    identity = _external_identity(
+        {
+            "iss": " https://issuer.example ",
+            "aud": ["langflow-api"],
+            "groups": [" reviewers ", "engineering", "reviewers"],
+        }
+    )
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.provider_id == "customer-idp"
+    assert snapshot.provider_user_id == "external-subject"
+    assert snapshot.user_id == user.id
+    assert snapshot.memberships == ("engineering", "reviewers")
+    assert snapshot.authoritative is True
+    assert snapshot.complete is True
+    assert snapshot.claim_state is None
+    assert snapshot.claim_path == ("groups",)
+    db.commit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=True)
+
+    audit_details = audit.await_args.kwargs
+    assert audit_details["action"] == "directory_membership:reconcile"
+    assert audit_details["obj"] == f"user:{user.id}"
+    assert audit_details["result"] == "allow"
+    assert audit_details["details"] == {
+        "provider_id": "customer-idp",
+        "issuer": "https://issuer.example",
+        "subject": "external-subject",
+        "audience": ["langflow-api"],
+        "source": "external_bearer",
+        "membership_count": 2,
+        "membership_sha256": hashlib.sha256(b"engineering\0reviewers").hexdigest(),
+        "changed": True,
+        "added": 2,
+        "removed": 1,
+        "authoritative": True,
+        "complete": True,
+    }
+
+
+@pytest.mark.anyio
+async def test_external_group_reconciliation_accepts_present_empty_claim(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipClaimState, DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult())
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"groups": []}),
+            user=user,
+            db=db,
+        )
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.memberships == ()
+    assert snapshot.claim_state is DirectoryMembershipClaimState.EMPTY
+    db.commit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=False)
+
+
+@pytest.mark.anyio
+async def test_external_group_reconciliation_resolves_nested_claim_path(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(),
+        claim_path=("realm_access", "groups"),
+    )
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"realm_access": {"groups": [" engineering "]}}),
+            user=user,
+            db=db,
+        )
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.memberships == ("engineering",)
+    assert snapshot.claim_path == ("realm_access", "groups")
+    authz.external_groups_claim.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_nested_claim_path_does_not_collide_with_literal_dotted_overage_name(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(),
+        claim_path=("realm_access", "groups"),
+    )
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity(
+                {
+                    "_claim_names": {"realm_access.groups": "src1"},
+                    "realm_access": {"groups": ["engineering"]},
+                }
+            ),
+            user=user,
+            db=db,
+        )
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.memberships == ("engineering",)
+    assert snapshot.claim_state is None
+
+
+@pytest.mark.anyio
+async def test_nested_claim_path_detects_top_level_parent_overage(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipClaimState, DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(),
+        claim_path=("realm_access", "groups"),
+    )
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"_claim_names": {"realm_access": "src1"}}),
+            user=user,
+            db=db,
+        )
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.memberships == ()
+    assert snapshot.claim_state is DirectoryMembershipClaimState.OVERAGE
+
+
+@pytest.mark.anyio
+async def test_external_group_reconciliation_marks_invalid_nested_container_malformed(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipClaimState, DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(),
+        claim_path=("realm_access", "groups"),
+    )
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"realm_access": "not-an-object"}),
+            user=user,
+            db=db,
+        )
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.claim_state is DirectoryMembershipClaimState.MALFORMED
+    assert snapshot.authoritative is False
+    assert snapshot.complete is False
+
+
+@pytest.mark.parametrize(
+    ("claims", "expected_reason"),
+    [
+        ({"iss": "https://issuer.example"}, "absent"),
+        (
+            {"_claim_names": {"groups": "src1"}, "_claim_sources": {"src1": {"endpoint": "https://graph"}}},
+            "overage",
+        ),
+        ({"groups": {"unexpected": "mapping"}}, "malformed"),
+        ({"groups": ["engineering", 7]}, "malformed"),
+        ({"groups": ["   "]}, "malformed"),
+        ({"groups": ["x" * 257]}, "malformed"),
+        ({"groups": [f"group-{index}" for index in range(501)]}, "too_many"),
+    ],
+    ids=["absent", "entra-overage", "invalid-type", "non-string", "blank", "overlong", "too-many"],
+)
+@pytest.mark.anyio
+async def test_incomplete_external_group_claim_skips_authoritative_reconciliation(
+    auth_service: AuthService,
+    claims: dict,
+    expected_reason: str,
+):
+    from lfx.services.authorization import DirectoryMembershipClaimState, DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True))
+    events: list[str] = []
+    db.commit.side_effect = lambda: events.append("commit")
+    audit = AsyncMock(side_effect=lambda **_kwargs: events.append("audit"))
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity(claims),
+            user=user,
+            db=db,
+        )
+
+    snapshot = authz.ingest_directory_membership_snapshot.await_args.kwargs["snapshot"]
+    assert snapshot.memberships == ()
+    assert snapshot.authoritative is False
+    assert snapshot.complete is False
+    assert snapshot.claim_state is DirectoryMembershipClaimState(expected_reason)
+    assert snapshot.claim_path == ("groups",)
+    db.commit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=True)
+    audit.assert_awaited_once()
+    assert events == ["commit", "audit"]
+    audit_call = audit.await_args.kwargs
+    assert audit_call["action"] == "directory_membership:reconcile"
+    assert audit_call["obj"] == f"user:{user.id}"
+    assert audit_call["result"] == "skip"
+    assert audit_call["details"] == {
+        "provider_id": "customer-idp",
+        "issuer": claims.get("iss"),
+        "subject": "external-subject",
+        "audience": None,
+        "source": "external_bearer",
+        "claim_name": "groups",
+        "reason": expected_reason,
+        "authoritative": False,
+        "complete": False,
+    }
+
+
+@pytest.mark.anyio
+async def test_incomplete_external_group_claim_reaches_plugin_before_commit(auth_service: AuthService):
+    from lfx.services.authorization import AuthorizationMutationRejected
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=None)
+    authz.ingest_directory_membership_snapshot.side_effect = AuthorizationMutationRejected("Group claim required")
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()) as audit,
+        pytest.raises(InvalidTokenError, match="Group claim required") as exc_info,
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({}),
+            user=user,
+            db=db,
+        )
+
+    authz.ingest_directory_membership_snapshot.assert_awaited_once()
+    db.commit.assert_not_awaited()
+    audit.assert_not_awaited()
+    assert isinstance(exc_info.value.__cause__, AuthorizationMutationRejected)
+
+
+@pytest.mark.anyio
+async def test_incomplete_external_group_claim_preserves_legacy_complete_only_plugin_contract(
+    auth_service: AuthService,
+):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(changed=True),
+        supports_incomplete=False,
+    )
+    audit = AsyncMock()
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({}),
+            user=user,
+            db=db,
+        )
+
+    authz.supports_incomplete_directory_membership_snapshots.assert_awaited_once_with()
+    authz.ingest_directory_membership_snapshot.assert_not_awaited()
+    authz.directory_membership_committed.assert_not_awaited()
+    db.commit.assert_awaited_once()
+    assert audit.await_args.kwargs["result"] == "skip"
+    assert audit.await_args.kwargs["details"]["reason"] == "absent"
+
+
+@pytest.mark.anyio
+async def test_incomplete_external_group_claim_preserves_duck_typed_legacy_plugin_contract(
+    auth_service: AuthService,
+):
+    """A plugin predating the capability method never receives ambiguous empty membership."""
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True))
+    del authz.supports_incomplete_directory_membership_snapshots
+    audit = AsyncMock()
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({}),
+            user=user,
+            db=db,
+        )
+
+    authz.ingest_directory_membership_snapshot.assert_not_awaited()
+    authz.directory_membership_committed.assert_not_awaited()
+    db.commit.assert_awaited_once()
+    assert audit.await_args.kwargs["result"] == "skip"
+    assert audit.await_args.kwargs["details"]["reason"] == "absent"
+
+
+@pytest.mark.anyio
+async def test_external_group_reconciliation_plugin_opt_out_is_not_a_skip(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(changed=True),
+        claim_name=None,
+    )
+    audit = AsyncMock()
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({}),
+            user=user,
+            db=db,
+        )
+
+    authz.ingest_directory_membership_snapshot.assert_not_awaited()
+    db.commit.assert_not_awaited()
+    audit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "legacy_result",
+    [None, SimpleNamespace(changed=True)],
+    ids=["none", "changed-only"],
+)
+@pytest.mark.anyio
+async def test_legacy_directory_ingest_result_invalidates_conservatively(
+    auth_service: AuthService,
+    legacy_result,
+):
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=legacy_result)
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"groups": ["engineering"]}),
+            user=user,
+            db=db,
+        )
+
+    db.commit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=True)
+
+
+@pytest.mark.anyio
+async def test_directory_post_commit_failure_does_not_fail_authentication(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True, added=1))
+    authz.directory_membership_committed.side_effect = RuntimeError("replica unavailable")
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=AsyncMock()),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"groups": ["engineering"]}),
+            user=user,
+            db=db,
+        )
+
+    db.commit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=True)
+
+
+@pytest.mark.anyio
+async def test_directory_post_commit_audit_failure_does_not_fail_authentication(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True, added=1))
+    audit = AsyncMock(side_effect=RuntimeError("audit settings unavailable"))
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"groups": ["engineering"]}),
+            user=user,
+            db=db,
+        )
+
+    db.commit.assert_awaited_once()
+    audit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=True)
+
+
+@pytest.mark.anyio
+async def test_directory_skip_audit_failure_does_not_fail_authentication(auth_service: AuthService):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True))
+    audit = AsyncMock(side_effect=RuntimeError("audit settings unavailable"))
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({}),
+            user=user,
+            db=db,
+        )
+
+    authz.ingest_directory_membership_snapshot.assert_awaited_once()
+    db.commit.assert_awaited_once()
+    audit.assert_awaited_once()
+    authz.directory_membership_committed.assert_awaited_once_with(user_id=user.id, changed=True)
+
+
+# =============================================================================
+# LE-2109: bearer tokens arrive on every request, so an unchanged directory
+# state must not be reconciled (and audited) again on every one of them.
+# =============================================================================
+
+
+@pytest.mark.anyio
+async def test_unchanged_directory_state_reconciles_once_per_interval(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 60
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=False))
+    audit = AsyncMock()
+    identity = _external_identity({"groups": ["engineering", "reviewers"]})
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        for _ in range(5):
+            await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+
+    # One reconciliation and one audit row for five authenticated requests,
+    # while the JIT/profile bookkeeping of every request is still committed.
+    authz.ingest_directory_membership_snapshot.assert_awaited_once()
+    assert audit.await_count == 1
+    assert db.commit.await_count == 5
+
+
+@pytest.mark.anyio
+async def test_changed_group_claim_reconciles_immediately(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=False))
+    audit = AsyncMock()
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"groups": ["engineering"]}),
+            user=user,
+            db=db,
+        )
+        await auth_service._reconcile_verified_external_groups(
+            identity=_external_identity({"groups": ["engineering", "reviewers"]}),
+            user=user,
+            db=db,
+        )
+
+    assert authz.ingest_directory_membership_snapshot.await_count == 2
+    memberships = [
+        call.kwargs["snapshot"].memberships for call in authz.ingest_directory_membership_snapshot.await_args_list
+    ]
+    assert memberships == [("engineering",), ("engineering", "reviewers")]
+
+
+@pytest.mark.anyio
+async def test_reconciliation_that_changed_state_is_confirmed_before_it_is_cached(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """A pass that wrote something must not hide the next request's retry."""
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True, added=1))
+    audit = AsyncMock()
+    identity = _external_identity({"groups": ["engineering"]})
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+        authz.ingest_directory_membership_snapshot.return_value = DirectoryMembershipIngestResult(changed=False)
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+
+    assert authz.ingest_directory_membership_snapshot.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_zero_reconcile_interval_reconciles_every_request(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 0
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=False))
+    audit = AsyncMock()
+    identity = _external_identity({"groups": ["engineering"]})
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        for _ in range(3):
+            await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+
+    assert authz.ingest_directory_membership_snapshot.await_count == 3
+
+
+@pytest.mark.anyio
+async def test_incomplete_claim_skip_is_not_audited_on_every_request(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 60
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(
+        result=DirectoryMembershipIngestResult(),
+        supports_incomplete=False,
+    )
+    audit = AsyncMock()
+    identity = _external_identity({})
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        for _ in range(4):
+            await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+
+    authz.ingest_directory_membership_snapshot.assert_not_awaited()
+    assert audit.await_count == 1
+    assert db.commit.await_count == 4
+
+
+@pytest.mark.anyio
+async def test_group_revoked_after_promotion_reconciles_immediately(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """A group set the user moved past must not be served from an earlier cache entry.
+
+    LE-2099 QA follow-up: ``[devs]`` reconciled and cached, then a promotion to
+    ``[admins, devs]``, then the IdP revokes ``admins``. The claim now differs
+    from the last reconciled state, so it must reconcile on the next request
+    rather than after the interval expires - privilege removal is the case
+    that must not be delayed.
+    """
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=True, added=1))
+    audit = AsyncMock()
+    developer = _external_identity({"groups": ["lf-devs"]})
+    promoted = _external_identity({"groups": ["lf-admins", "lf-devs"]})
+    ingest = authz.ingest_directory_membership_snapshot
+
+    async def reconcile(identity, *, changed: bool) -> None:
+        ingest.return_value = DirectoryMembershipIngestResult(changed=changed, added=int(changed))
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=user, db=db)
+
+    def memberships_seen() -> list[tuple[str, ...]]:
+        return [call.kwargs["snapshot"].memberships for call in ingest.await_args_list]
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        # 1) first login grants developer, 2) the confirming pass caches [devs]
+        await reconcile(developer, changed=True)
+        await reconcile(developer, changed=False)
+        await reconcile(developer, changed=False)
+        assert ingest.await_count == 2, "the confirming pass must be cached"
+
+        # 3) promotion: a group set never seen before reconciles at once
+        await reconcile(promoted, changed=True)
+        assert ingest.await_count == 3
+
+        # 4) revocation back to the earlier group set must reconcile immediately,
+        #    even though [devs] was cached in step 2 and its TTL has not expired.
+        await reconcile(developer, changed=True)
+        assert ingest.await_count == 4, "a revoked group kept its role from a stale cache entry"
+        assert memberships_seen()[-1] == ("lf-devs",)
+
+        # The confirming pass caches the reconciled state again and later
+        # identical requests are still skipped: the cache keeps working.
+        await reconcile(developer, changed=False)
+        await reconcile(developer, changed=False)
+        await reconcile(developer, changed=False)
+        assert ingest.await_count == 5
+
+        # A later promotion is again a change from the last reconciled state.
+        await reconcile(promoted, changed=True)
+        assert ingest.await_count == 6
+
+    assert memberships_seen() == [
+        ("lf-devs",),
+        ("lf-devs",),
+        ("lf-admins", "lf-devs"),
+        ("lf-devs",),
+        ("lf-devs",),
+        ("lf-admins", "lf-devs"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_revocation_reconciles_even_after_the_promotion_was_confirmed_and_cached(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """Both the promoted and the earlier state were cached; the older one must not win."""
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=False))
+    audit = AsyncMock()
+    developer = _external_identity({"groups": ["lf-devs"]})
+    promoted = _external_identity({"groups": ["lf-admins", "lf-devs"]})
+    ingest = authz.ingest_directory_membership_snapshot
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(identity=developer, user=user, db=db)
+        ingest.return_value = DirectoryMembershipIngestResult(changed=True, added=1)
+        await auth_service._reconcile_verified_external_groups(identity=promoted, user=user, db=db)
+        ingest.return_value = DirectoryMembershipIngestResult(changed=False)
+        await auth_service._reconcile_verified_external_groups(identity=promoted, user=user, db=db)
+        assert ingest.await_count == 3
+
+        # Revocation: [devs] is the state cached first, [admins, devs] the one
+        # cached last. Neither may hide the change.
+        ingest.return_value = DirectoryMembershipIngestResult(changed=True, removed=1)
+        await auth_service._reconcile_verified_external_groups(identity=developer, user=user, db=db)
+
+    assert ingest.await_count == 4
+    assert ingest.await_args_list[-1].kwargs["snapshot"].memberships == ("lf-devs",)
+
+
+@pytest.mark.anyio
+async def test_reconcile_cache_is_scoped_per_user(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """Remembering one user's state must not evict or leak into another user's entry."""
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    first_user = _dummy_user(uuid4())
+    second_user = _dummy_user(uuid4())
+    db = AsyncMock()
+    authz = _DirectoryAuthorizationStub(result=DirectoryMembershipIngestResult(changed=False))
+    audit = AsyncMock()
+    identity = _external_identity({"groups": ["engineering"]})
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=first_user, db=db)
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=second_user, db=db)
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=first_user, db=db)
+        await auth_service._reconcile_verified_external_groups(identity=identity, user=second_user, db=db)
+
+    assert authz.ingest_directory_membership_snapshot.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_change_landing_after_a_concurrent_noop_pass_evicts_its_entry(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """An old-token no-op pass must not keep serving once an overlapping pass changed the state.
+
+    The promotion pass begins first and is held inside the plugin. Meanwhile
+    the old token's ``[devs]`` pass verifies the still-unchanged state and is
+    remembered. When the promotion commits, that entry must be evicted, or
+    the next ``[devs]`` request would be skipped while the user holds admin.
+    """
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+    audit = AsyncMock()
+    developer = _external_identity({"groups": ["lf-devs"]})
+    promoted = _external_identity({"groups": ["lf-admins", "lf-devs"]})
+    promotion_in_plugin = asyncio.Event()
+    release_promotion = asyncio.Event()
+
+    async def ingest(*, session, snapshot):  # noqa: ARG001
+        if snapshot.memberships == ("lf-admins", "lf-devs"):
+            promotion_in_plugin.set()
+            await release_promotion.wait()
+            return DirectoryMembershipIngestResult(changed=True, added=1)
+        return DirectoryMembershipIngestResult(changed=False)
+
+    authz = _DirectoryAuthorizationStub(result=None)
+    authz.ingest_directory_membership_snapshot = AsyncMock(side_effect=ingest)
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        promotion = asyncio.create_task(
+            auth_service._reconcile_verified_external_groups(identity=promoted, user=user, db=db)
+        )
+        await promotion_in_plugin.wait()
+        await auth_service._reconcile_verified_external_groups(identity=developer, user=user, db=db)
+        assert authz.ingest_directory_membership_snapshot.await_count == 2
+        release_promotion.set()
+        await promotion
+
+        await auth_service._reconcile_verified_external_groups(identity=developer, user=user, db=db)
+
+    assert authz.ingest_directory_membership_snapshot.await_count == 3, (
+        "the [devs] verdict cached before the promotion landed was served after it"
+    )
+    assert authz.ingest_directory_membership_snapshot.await_args_list[-1].kwargs["snapshot"].memberships == ("lf-devs",)
+
+
+@pytest.mark.anyio
+async def test_noop_pass_that_verified_a_superseded_state_is_not_remembered(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """A no-op verdict reached before a change landed must be discarded, not cached after it.
+
+    The old token's ``[devs]`` pass verifies the state and is held at commit.
+    The promotion then begins, changes the state and commits. When the held
+    pass resumes and tries to remember ``[devs]``, its verdict describes a
+    state the user has moved past and must be dropped.
+    """
+    from lfx.services.authorization import DirectoryMembershipIngestResult
+
+    auth_settings.EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS = 3600
+    user = _dummy_user(uuid4())
+    audit = AsyncMock()
+    developer = _external_identity({"groups": ["lf-devs"]})
+    promoted = _external_identity({"groups": ["lf-admins", "lf-devs"]})
+    developer_at_commit = asyncio.Event()
+    release_developer = asyncio.Event()
+
+    async def held_commit() -> None:
+        developer_at_commit.set()
+        await release_developer.wait()
+
+    held_db = AsyncMock()
+    held_db.commit = AsyncMock(side_effect=held_commit)
+    db = AsyncMock()
+
+    async def ingest(*, session, snapshot):  # noqa: ARG001
+        if snapshot.memberships == ("lf-admins", "lf-devs"):
+            return DirectoryMembershipIngestResult(changed=True, added=1)
+        return DirectoryMembershipIngestResult(changed=False)
+
+    authz = _DirectoryAuthorizationStub(result=None)
+    authz.ingest_directory_membership_snapshot = AsyncMock(side_effect=ingest)
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch("langflow.services.authorization.audit.audit_decision", new=audit),
+    ):
+        held = asyncio.create_task(
+            auth_service._reconcile_verified_external_groups(identity=developer, user=user, db=held_db)
+        )
+        await developer_at_commit.wait()
+        await auth_service._reconcile_verified_external_groups(identity=promoted, user=user, db=db)
+        assert authz.ingest_directory_membership_snapshot.await_count == 2
+        release_developer.set()
+        await held
+
+        await auth_service._reconcile_verified_external_groups(identity=developer, user=user, db=db)
+
+    assert authz.ingest_directory_membership_snapshot.await_count == 3, (
+        "a stale [devs] verdict was cached after the promotion had already landed"
+    )
+
+
+# =============================================================================
+# LE-2099 / BUG-02: a backend outage is not a credential verdict
+# =============================================================================
+
+
+@pytest.mark.anyio
+async def test_transient_database_failure_is_not_reported_as_an_authentication_failure(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """A deadlock victim never judged the token, so it must not answer 401."""
+    from langflow.services.auth.exceptions import AuthBackendUnavailableError
+    from sqlalchemy.exc import DBAPIError
+
+    class _DeadlockDetectedError(Exception):
+        """Stand-in for psycopg's DeadlockDetected (SQLSTATE 40P01)."""
+
+        sqlstate = "40P01"
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    identity = _external_identity({"groups": ["engineering"]})
+    deadlock = DBAPIError(
+        "SELECT pg_advisory_xact_lock(%(lock_key)s::BIGINT)",
+        {},
+        _DeadlockDetectedError("deadlock detected"),
+    )
+    db = AsyncMock()
+
+    with (
+        patch("langflow.services.auth.service.resolve_external_identity", AsyncMock(return_value=identity)),
+        patch.object(auth_service, "_materialize_external_user", AsyncMock(return_value=_dummy_user(uuid4()))),
+        patch.object(
+            auth_service,
+            "_reconcile_verified_external_groups",
+            AsyncMock(side_effect=deadlock),
+        ),
+        pytest.raises(AuthBackendUnavailableError) as exc_info,
+    ):
+        await auth_service._authenticate_with_external_token("external-token", db)
+
+    assert exc_info.value.error_code == "auth_backend_unavailable"
+    assert exc_info.value.__cause__ is deadlock
+
+
+@pytest.mark.anyio
+async def test_backend_unavailable_short_circuits_the_remaining_credentials(auth_service: AuthService):
+    """A backend outage must not be retried against every other credential."""
+    from langflow.services.auth.exceptions import AuthBackendUnavailableError
+
+    db = AsyncMock()
+    outage = AuthBackendUnavailableError()
+
+    with (
+        patch.object(auth_service, "_authenticate_with_token", side_effect=outage),
+        patch.object(auth_service, "_authenticate_with_external_token", new=AsyncMock()) as external,
+        patch.object(auth_service, "_authenticate_with_api_key", new=AsyncMock()) as api_key,
+        pytest.raises(AuthBackendUnavailableError) as exc_info,
+    ):
+        await auth_service.authenticate_with_credentials(
+            token="native-token",  # noqa: S106  # pragma: allowlist secret
+            api_key="an-api-key",  # pragma: allowlist secret
+            db=db,
+            external_token="external-token",  # noqa: S106  # pragma: allowlist secret
+        )
+
+    assert exc_info.value is outage
+    external.assert_not_awaited()
+    api_key.assert_not_awaited()
+
+
+def test_backend_unavailable_maps_to_a_retryable_503():
+    from fastapi import status
+    from langflow.services.auth.exceptions import AuthBackendUnavailableError
+    from langflow.services.auth.utils import _auth_error_to_http
+
+    http_error = _auth_error_to_http(AuthBackendUnavailableError())
+
+    assert http_error.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert http_error.headers == {"Retry-After": "1"}
+
+
+@pytest.mark.anyio
+async def test_a_deadlocked_attempt_is_replayed_before_it_is_reported(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """The victim transaction rolled back, so replaying it is the fix."""
+    from sqlalchemy.exc import DBAPIError
+
+    class _DeadlockDetectedError(Exception):
+        sqlstate = "40P01"
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    identity = _external_identity({"groups": ["engineering"]})
+    reconcile = AsyncMock(side_effect=[DBAPIError("stmt", {}, _DeadlockDetectedError("deadlock detected")), None])
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+
+    with (
+        patch("langflow.services.auth.service.resolve_external_identity", AsyncMock(return_value=identity)),
+        patch.object(auth_service, "_materialize_external_user", AsyncMock(return_value=user)),
+        patch.object(auth_service, "_reconcile_verified_external_groups", reconcile),
+    ):
+        resolved = await auth_service._authenticate_with_external_token("external-token", db)
+
+    assert resolved is user
+    assert reconcile.await_count == 2
+    db.rollback.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_a_concurrent_assignment_race_is_replayed_not_rejected(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """Two logins racing to create one effective assignment converge on replay."""
+    from sqlalchemy.exc import IntegrityError
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    identity = _external_identity({"groups": ["engineering"]})
+    race = IntegrityError("INSERT INTO authz_role_assignment ...", {}, Exception("UNIQUE constraint failed"))
+    reconcile = AsyncMock(side_effect=[race, None])
+    user = _dummy_user(uuid4())
+    db = AsyncMock()
+
+    with (
+        patch("langflow.services.auth.service.resolve_external_identity", AsyncMock(return_value=identity)),
+        patch.object(auth_service, "_materialize_external_user", AsyncMock(return_value=user)),
+        patch.object(auth_service, "_reconcile_verified_external_groups", reconcile),
+    ):
+        resolved = await auth_service._authenticate_with_external_token("external-token", db)
+
+    assert resolved is user
+    assert reconcile.await_count == 2
+
+
+def test_only_rolled_back_backend_failures_count_as_retryable():
+    """A constraint violation is a real verdict; a deadlock victim is not."""
+    from langflow.services.auth.service import _is_retryable_backend_failure
+    from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+
+    class _OrigError(Exception):
+        def __init__(self, sqlstate: str) -> None:
+            super().__init__(sqlstate)
+            self.sqlstate = sqlstate
+
+    assert _is_retryable_backend_failure(DBAPIError("stmt", {}, _OrigError("40P01"))) is True
+    assert _is_retryable_backend_failure(DBAPIError("stmt", {}, _OrigError("40001"))) is True
+    assert _is_retryable_backend_failure(OperationalError("stmt", {}, _OrigError("57P01"))) is True
+    assert _is_retryable_backend_failure(IntegrityError("stmt", {}, _OrigError("23505"))) is False
+    assert _is_retryable_backend_failure(ValueError("unrelated")) is False
+
+    # A transient failure re-raised behind an application error still counts.
+    wrapped = RuntimeError("reconciliation failed")
+    wrapped.__cause__ = DBAPIError("stmt", {}, _OrigError("40P01"))
+    assert _is_retryable_backend_failure(wrapped) is True
+
+
+def test_credential_errors_keep_their_existing_status_codes():
+    from fastapi import status
+    from langflow.services.auth.exceptions import InvalidCredentialsError
+    from langflow.services.auth.utils import _auth_error_to_http
+
+    assert _auth_error_to_http(InvalidCredentialsError()).status_code == status.HTTP_403_FORBIDDEN
+    assert _auth_error_to_http(InvalidTokenError("nope")).status_code == status.HTTP_401_UNAUTHORIZED
+
+
 # =============================================================================
 # External fallback (F2/F14): a valid external credential is tried when native fails
 # =============================================================================
+
+
+@pytest.mark.parametrize("native_token", [None, "native-token"], ids=["external-only", "distinct-fallback"])
+@pytest.mark.anyio
+async def test_external_group_policy_rejection_preserves_public_auth_error_across_credential_paths(
+    auth_service: AuthService,
+    native_token: str | None,
+):
+    """Typed plugin rejection remains an actionable auth error on every external path."""
+    group_error = InvalidTokenError("Group claim required")
+    native_error = InvalidTokenError("Native token rejected")
+    external_credential = "external-token"
+    db = AsyncMock()
+
+    with (
+        patch.object(auth_service, "_authenticate_with_token", side_effect=native_error) as authenticate_native,
+        patch.object(
+            auth_service,
+            "_authenticate_with_external_token",
+            side_effect=group_error,
+        ) as authenticate_external,
+        pytest.raises(InvalidTokenError, match="Group claim required") as exc_info,
+    ):
+        await auth_service.authenticate_with_credentials(
+            token=native_token,
+            api_key=None,
+            db=db,
+            external_token=external_credential,
+        )
+
+    assert exc_info.value is group_error
+    if native_token is None:
+        authenticate_native.assert_not_awaited()
+    else:
+        authenticate_native.assert_awaited_once_with(native_token, db)
+    authenticate_external.assert_awaited_once_with(external_credential, db)
 
 
 @pytest.mark.anyio
@@ -1086,7 +2409,9 @@ async def test_invalid_native_token_falls_back_to_external_credential(
         auth_settings,
     )
     user = await auth_service._materialize_external_user(identity, async_session)
-    await async_session.flush()
+    # This fixture represents state that predates the request. Persist it so the
+    # credential-boundary rollback below cannot correctly discard the setup.
+    await async_session.commit()
 
     # A present-but-invalid native token must NOT shadow the valid external one.
     external_token = _external_jwt(
@@ -1104,6 +2429,232 @@ async def test_invalid_native_token_falls_back_to_external_credential(
         clear_current_auth_context()
 
     assert result.id == user.id
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "failure_type"),
+    [
+        ("credentials", RuntimeError),
+        ("credentials", InvalidTokenError),
+        ("access-token", InvalidTokenError),
+    ],
+    ids=["credentials-unexpected-error", "credentials-policy-rejection", "access-token-policy-rejection"],
+)
+@pytest.mark.anyio
+async def test_distinct_external_fallback_rolls_back_and_replaces_failed_native_state(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    async_session,
+    entrypoint: str,
+    failure_type: type[Exception],
+):
+    """A successful distinct external fallback starts after a clean native-auth boundary."""
+    from langflow.services.auth.external import (
+        ExternalAccessContext,
+        get_current_external_access_context,
+        identity_from_claims,
+        set_current_external_access_context,
+    )
+    from sqlmodel import select
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    auth_settings.EXTERNAL_AUTH_TRUSTED_JWT_DECODE = True
+    auth_settings.EXTERNAL_AUTH_PROVIDER = "external"
+    auth_settings.EXTERNAL_AUTH_ACCESS_CEILING_ENABLED = True
+    auth_settings.EXTERNAL_AUTH_ACCESS_CLAIM = "access"
+
+    external_claims = {
+        "sub": "external-boundary-subject",
+        "preferred_username": "external-boundary-user",
+        "access": "editor",
+    }
+    identity = identity_from_claims(external_claims, auth_settings)
+    external_user = await auth_service._materialize_external_user(identity, async_session)
+    await async_session.commit()
+
+    failed_native_user = _dummy_user(uuid4())
+    failed_native_user.username = "failed-native-boundary-user"
+
+    async def stage_native_state_then_fail(_token: str, db) -> None:
+        db.add(failed_native_user)
+        await db.flush()
+        set_current_auth_context(AuthCredentialContext(method=AUTH_METHOD_JWT))
+        set_current_external_access_context(
+            ExternalAccessContext(provider="stale-native", subject="stale-subject", level="viewer")
+        )
+        msg = "native authentication failed after staging state"
+        raise failure_type(msg)
+
+    real_external_auth = auth_service._authenticate_with_external_token
+
+    async def authenticate_external_from_clean_boundary(token: str, db):
+        assert get_current_auth_context() is None
+        assert get_current_external_access_context() is None
+        return await real_external_auth(token, db)
+
+    external_token = _external_jwt(auth_service, external_claims)
+
+    try:
+        with (
+            patch.object(auth_service, "_authenticate_with_token", new=stage_native_state_then_fail),
+            patch.object(
+                auth_service,
+                "_authenticate_with_external_token",
+                new=authenticate_external_from_clean_boundary,
+            ),
+        ):
+            if entrypoint == "credentials":
+                result = await auth_service.authenticate_with_credentials(
+                    token="native-token",  # noqa: S106
+                    api_key=None,
+                    db=async_session,
+                    external_token=external_token,
+                )
+            else:
+                result = await auth_service.get_current_user_from_access_token(
+                    "native-token",
+                    async_session,
+                    external_token=external_token,
+                )
+
+        await async_session.commit()
+        persisted_failed_native_user = (
+            await async_session.exec(select(User).where(User.id == failed_native_user.id))
+        ).first()
+        auth_context = get_current_auth_context()
+        external_context = get_current_external_access_context()
+
+        assert result.id == external_user.id
+        assert persisted_failed_native_user is None
+        assert auth_context == AuthCredentialContext(method=AUTH_METHOD_EXTERNAL, external_provider="external")
+        assert external_context is not None
+        assert external_context.provider == "external"
+        assert external_context.subject == "external-boundary-subject"
+        assert external_context.level == "editor"
+    finally:
+        clear_current_auth_context()
+        set_current_external_access_context(None)
+
+
+def _foreign_external_jwt(claims: dict) -> str:
+    """Encode an IdP-style JWT the native decoder cannot verify.
+
+    Signed with a key that is not the service secret so native JWT decoding
+    fails, while the trusted external decode path
+    (EXTERNAL_AUTH_TRUSTED_JWT_DECODE) accepts it without signature checks.
+    """
+    payload = {"exp": datetime.now(timezone.utc) + timedelta(minutes=5), **claims}
+    return jwt.encode(payload, "not-the-service-secret-at-least-32-bytes", algorithm="HS256")
+
+
+@pytest.mark.parametrize("entrypoint", ["credentials", "access-token"])
+@pytest.mark.anyio
+async def test_single_credential_policy_rejection_exits_with_clean_session_and_context(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    async_session,
+    entrypoint: str,
+):
+    """A policy-rejected identity must not survive an exceptional auth exit (LE-2109).
+
+    With ``token == external_token`` the external fallback runs after native
+    verification rejects the token, so the exceptional exit itself must roll
+    back the staged JIT rows and clear the identity contexts: callers that swallow auth errors
+    (``get_optional_user``) let the request complete, and the request-scoped
+    session auto-commits at teardown.
+    """
+    from langflow.services.auth.external import get_current_external_access_context
+    from langflow.services.database.models.auth import SSOUserProfile
+    from lfx.services.authorization import AuthorizationMutationRejected
+    from sqlmodel import select
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    auth_settings.EXTERNAL_AUTH_TRUSTED_JWT_DECODE = True
+    auth_settings.EXTERNAL_AUTH_PROVIDER = "external"
+
+    token = _foreign_external_jwt(
+        {"sub": "rejected-subject", "preferred_username": "rejected-user", "groups": ["blocked-group"]}
+    )
+    authz = _DirectoryAuthorizationStub(result=None)
+    authz.ingest_directory_membership_snapshot = AsyncMock(
+        side_effect=AuthorizationMutationRejected("Group membership rejected")
+    )
+
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch.object(auth_service, "_initialize_jit_user_defaults", new=AsyncMock()),
+    ):
+        if entrypoint == "credentials":
+            attempt = auth_service.authenticate_with_credentials(
+                token=token,
+                api_key=None,
+                db=async_session,
+                external_token=token,
+            )
+        else:
+            attempt = auth_service.get_current_user_from_access_token(token, async_session, external_token=token)
+        with pytest.raises(InvalidTokenError, match="Group membership rejected"):
+            await attempt
+
+    # What the request-scoped session_scope teardown does when a caller
+    # swallowed the auth error and the request completed cleanly.
+    await async_session.commit()
+
+    persisted_profile = (
+        await async_session.exec(select(SSOUserProfile).where(SSOUserProfile.sso_user_id == "rejected-subject"))
+    ).first()
+    assert persisted_profile is None
+    assert get_current_auth_context() is None
+    assert get_current_external_access_context() is None
+
+
+@pytest.mark.anyio
+async def test_get_optional_user_swallowed_policy_rejection_stages_nothing_for_commit(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    async_session,
+):
+    """A swallowed policy rejection must leave nothing for the teardown auto-commit."""
+    from langflow.services.auth.external import get_current_external_access_context
+    from langflow.services.auth.utils import get_optional_user
+    from langflow.services.database.models.auth import SSOUserProfile
+    from lfx.services.authorization import AuthorizationMutationRejected
+    from sqlmodel import select
+
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    auth_settings.EXTERNAL_AUTH_TRUSTED_JWT_DECODE = True
+    auth_settings.EXTERNAL_AUTH_PROVIDER = "external"
+
+    token = _foreign_external_jwt(
+        {"sub": "optional-rejected-subject", "preferred_username": "optional-rejected-user", "groups": ["g"]}
+    )
+    authz = _DirectoryAuthorizationStub(result=None)
+    authz.ingest_directory_membership_snapshot = AsyncMock(
+        side_effect=AuthorizationMutationRejected("Group membership rejected")
+    )
+
+    request = _http_request({"X-External-Auth": token})
+    with (
+        patch("langflow.services.deps.get_authorization_service", return_value=authz),
+        patch.object(auth_service, "_initialize_jit_user_defaults", new=AsyncMock()),
+        patch("langflow.services.auth.utils._auth_service", return_value=auth_service),
+        patch("langflow.services.auth.utils.get_settings_service", return_value=auth_service.settings),
+    ):
+        user = await get_optional_user(request, token, None, None, db=async_session)
+
+    assert user is None
+    # The request completed cleanly as anonymous, so the request-scoped
+    # session_scope teardown auto-commits.
+    await async_session.commit()
+
+    persisted_profile = (
+        await async_session.exec(
+            select(SSOUserProfile).where(SSOUserProfile.sso_user_id == "optional-rejected-subject")
+        )
+    ).first()
+    assert persisted_profile is None
+    assert get_current_auth_context() is None
+    assert get_current_external_access_context() is None
 
 
 @pytest.mark.anyio
@@ -1184,7 +2735,8 @@ async def test_access_token_path_falls_back_to_external_on_invalid_native(
         auth_settings,
     )
     user = await auth_service._materialize_external_user(identity, async_session)
-    await async_session.flush()
+    # Model preexisting state; the fallback rollback must not erase this setup.
+    await async_session.commit()
 
     external_token = _external_jwt(auth_service, {"sub": "ext-p1-1", "preferred_username": "dave"})
 
@@ -1313,3 +2865,393 @@ async def test_api_key_entrypoint_clears_stale_external_access_ceiling(
         set_current_external_access_context(None)
 
     assert result.id == user.id
+
+
+# =============================================================================
+# get_current_user_mcp Tests — AUTO_LOGIN parity with the non-MCP entrypoints
+# =============================================================================
+
+
+@pytest.mark.anyio
+async def test_get_current_user_mcp_auto_login_alone_still_rejects(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """MCP credential resolution must honour skip_auth_auto_login like every other entrypoint.
+
+    With the default configuration (AUTO_LOGIN on, skip_auth_auto_login off) a caller
+    that presents no token and no API key must be rejected. Without this guard the MCP
+    transport endpoints resolve an anonymous request to the configured superuser while
+    every other authenticated route returns 403.
+    """
+    auth_settings.AUTO_LOGIN = True
+    auth_settings.skip_auth_auto_login = False
+    auth_settings.SUPERUSER = "admin"
+    superuser = _dummy_user(uuid4())
+
+    with (
+        patch(
+            "langflow.services.auth.service.get_user_by_username",
+            new=AsyncMock(return_value=superuser),
+        ) as mock_lookup,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await auth_service.get_current_user_mcp(
+            token=None,
+            query_param=None,
+            header_param=None,
+            db=AsyncMock(),
+        )
+
+    assert exc.value.status_code == status.HTTP_403_FORBIDDEN
+    assert exc.value.detail == AUTO_LOGIN_ERROR
+    mock_lookup.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_get_current_user_mcp_auto_login_skip_returns_superuser(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """AUTO_LOGIN + skip_auth_auto_login keeps the documented single-user MCP fallback."""
+    auth_settings.AUTO_LOGIN = True
+    auth_settings.skip_auth_auto_login = True
+    auth_settings.SUPERUSER = "admin"
+    superuser = _dummy_user(uuid4())
+
+    try:
+        with (
+            patch(
+                "langflow.services.auth.service.get_user_by_username",
+                new=AsyncMock(return_value=superuser),
+            ) as mock_lookup,
+            patch("langflow.services.auth.service.logger") as mock_logger,
+        ):
+            result = await auth_service.get_current_user_mcp(
+                token=None,
+                query_param=None,
+                header_param=None,
+                db=AsyncMock(),
+            )
+
+        assert result is superuser
+        mock_lookup.assert_awaited_once()
+        mock_logger.warning.assert_called_once_with(AUTO_LOGIN_WARNING)
+        assert get_current_auth_context().method == AUTH_METHOD_AUTO_LOGIN
+    finally:
+        clear_current_auth_context()
+
+
+@pytest.mark.anyio
+async def test_get_current_user_mcp_auto_login_skip_missing_superuser_rejects(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    """AUTO_LOGIN + skip_auth_auto_login with no superuser row must not fall through to allow."""
+    auth_settings.AUTO_LOGIN = True
+    auth_settings.skip_auth_auto_login = True
+    auth_settings.SUPERUSER = "admin"
+
+    with (
+        patch(
+            "langflow.services.auth.service.get_user_by_username",
+            new=AsyncMock(return_value=None),
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await auth_service.get_current_user_mcp(
+            token=None,
+            query_param=None,
+            header_param=None,
+            db=AsyncMock(),
+        )
+
+    assert exc.value.status_code == status.HTTP_403_FORBIDDEN
+
+
+@pytest.mark.anyio
+async def test_webhook_without_credentials_never_loads_the_flow_owner(auth_service: AuthService):
+    owner = _dummy_user(uuid4(), active=False)
+
+    with (
+        patch(
+            "langflow.services.auth.service.get_user_by_flow_id_or_endpoint_name",
+            new=AsyncMock(return_value=owner),
+        ) as lookup,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await auth_service.get_webhook_user(str(uuid4()), SimpleNamespace(headers={}, query_params={}))
+
+    assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+    lookup.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_webhook_auth_disabled_rejects_missing_credentials(auth_service: AuthService):
+    owner = _dummy_user(uuid4())
+
+    with (
+        patch(
+            "langflow.services.auth.service.get_user_by_flow_id_or_endpoint_name",
+            new=AsyncMock(return_value=owner),
+        ) as lookup,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await auth_service.get_webhook_user(str(uuid4()), SimpleNamespace(headers={}, query_params={}))
+
+    assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+    lookup.assert_not_awaited()
+
+
+def _http_request(headers: dict[str, str]) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+            "query_string": b"",
+        }
+    )
+
+
+def _enable_trusted_proxy(auth_settings: AuthSettings) -> None:
+    auth_settings.EXTERNAL_AUTH_ENABLED = True
+    auth_settings.EXTERNAL_AUTH_TRUSTED_JWT_DECODE = True
+    auth_settings.EXTERNAL_AUTH_PROVIDER = "external"
+    auth_settings.EXTERNAL_AUTH_TOKEN_HEADER = "X-External-Auth"  # noqa: S105
+    auth_settings.EXTERNAL_AUTH_TOKEN_COOKIE = "external-session"  # noqa: S105
+
+
+@pytest.mark.parametrize("native_channel", ["authorization-header", "native-cookie"])
+@pytest.mark.anyio
+async def test_http_native_token_is_not_sent_to_external_resolver(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    native_channel: str,
+):
+    from langflow.services.auth import utils as auth_utils
+
+    _enable_trusted_proxy(auth_settings)
+    native_token = _foreign_external_jwt({"sub": "native-channel-subject"})
+    external_token = "configured-external-credential"  # noqa: S105  # pragma: allowlist secret
+    if native_channel == "authorization-header":
+        request = _http_request({"Authorization": f"Bearer {native_token}", "X-External-Auth": external_token})
+    else:
+        request = _http_request({"Cookie": f"access_token_lf={native_token}; external-session={external_token}"})
+    token = await auth_utils.oauth2_login(request)
+    resolved_tokens = []
+
+    async def reject_external_token(token: str, _settings) -> None:
+        resolved_tokens.append(token)
+        msg = "External credential rejected"
+        raise InvalidTokenError(msg)
+
+    with (
+        patch("langflow.services.auth.utils._auth_service", return_value=auth_service),
+        patch("langflow.services.auth.utils.get_settings_service", return_value=auth_service.settings),
+        patch("langflow.services.auth.service.resolve_external_identity", new=reject_external_token),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await auth_utils.get_current_user(request, token, None, None, db=AsyncMock())
+
+    assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+    assert resolved_tokens == [external_token]
+
+
+@pytest.mark.anyio
+async def test_websocket_query_token_is_not_sent_to_external_resolver(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    from langflow.services.auth import utils as auth_utils
+
+    _enable_trusted_proxy(auth_settings)
+    native_token = _foreign_external_jwt({"sub": "query-channel-subject"})
+    external_token = "configured-external-credential"  # noqa: S105  # pragma: allowlist secret
+    websocket = WebSocket(
+        {
+            "type": "websocket",
+            "path": "/",
+            "headers": [(b"x-external-auth", external_token.encode())],
+            "query_string": f"token={native_token}".encode(),
+        },
+        receive=AsyncMock(),
+        send=AsyncMock(),
+    )
+    resolved_tokens = []
+
+    async def reject_external_token(token: str, _settings) -> None:
+        resolved_tokens.append(token)
+        msg = "External credential rejected"
+        raise InvalidTokenError(msg)
+
+    with (
+        patch("langflow.services.auth.utils._auth_service", return_value=auth_service),
+        patch("langflow.services.auth.utils.get_settings_service", return_value=auth_service.settings),
+        patch("langflow.services.auth.service.resolve_external_identity", new=reject_external_token),
+        pytest.raises(WebSocketException),
+    ):
+        await auth_utils.get_current_user_for_websocket(websocket, db=AsyncMock())
+
+    assert resolved_tokens == [external_token]
+
+
+@pytest.mark.anyio
+async def test_external_only_http_request_still_authenticates(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+):
+    from langflow.services.auth import utils as auth_utils
+    from langflow.services.auth.external import identity_from_claims
+
+    _enable_trusted_proxy(auth_settings)
+    external_token = "configured-external-credential"  # noqa: S105  # pragma: allowlist secret
+    request = _http_request({"X-External-Auth": external_token})
+    token = await auth_utils.oauth2_login(request)
+    identity = identity_from_claims({"sub": "external-only-subject"}, auth_settings)
+    user = _dummy_user(uuid4())
+    resolver = AsyncMock(return_value=identity)
+
+    with (
+        patch("langflow.services.auth.utils._auth_service", return_value=auth_service),
+        patch("langflow.services.auth.utils.get_settings_service", return_value=auth_service.settings),
+        patch("langflow.services.auth.utils.set_authenticated_telemetry_user"),
+        patch("langflow.services.auth.service.resolve_external_identity", new=resolver),
+        patch.object(auth_service, "_materialize_external_user", new=AsyncMock(return_value=user)),
+        patch.object(auth_service, "_reconcile_verified_external_groups", new=AsyncMock()),
+    ):
+        result = await auth_utils.get_current_user(request, token, None, None, db=AsyncMock())
+
+    assert result is user
+    resolver.assert_awaited_once_with(external_token, auth_settings)
+
+
+@pytest.mark.parametrize("entrypoint", ["optional", "workflow", "mcp"])
+@pytest.mark.anyio
+async def test_external_only_request_still_authenticates_across_entrypoints(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    entrypoint: str,
+):
+    from langflow.services.auth import utils as auth_utils
+    from langflow.services.auth.external import identity_from_claims
+
+    _enable_trusted_proxy(auth_settings)
+    external_token = "configured-external-credential"  # noqa: S105  # pragma: allowlist secret
+    request = _http_request({"X-External-Auth": external_token})
+    token = await auth_utils.oauth2_login(request)
+    identity = identity_from_claims({"sub": "external-only-subject"}, auth_settings)
+    user = _dummy_user(uuid4())
+    resolver = AsyncMock(return_value=identity)
+    db = AsyncMock()
+
+    @asynccontextmanager
+    async def db_scope():
+        yield db
+
+    with (
+        patch("langflow.services.auth.utils._auth_service", return_value=auth_service),
+        patch("langflow.services.auth.utils.get_settings_service", return_value=auth_service.settings),
+        patch("langflow.services.auth.utils.set_authenticated_telemetry_user"),
+        patch("langflow.services.auth.utils.session_scope", new=db_scope),
+        patch("langflow.services.auth.service.resolve_external_identity", new=resolver),
+        patch.object(auth_service, "_materialize_external_user", new=AsyncMock(return_value=user)),
+        patch.object(auth_service, "_reconcile_verified_external_groups", new=AsyncMock()),
+    ):
+        if entrypoint == "optional":
+            result = await auth_utils.get_optional_user(request, token, None, None, db=db)
+        elif entrypoint == "workflow":
+            result = await auth_utils.get_current_user_for_workflow(request, token, None, None)
+        else:
+            result = await auth_utils.get_current_user_mcp(request, token, None, None, db=db)
+
+    assert result.id == user.id
+    resolver.assert_awaited_once_with(external_token, auth_settings)
+
+
+@pytest.mark.parametrize("external_source", ["dedicated-header", "configured-cookie", "authorization", "missing"])
+@pytest.mark.parametrize(
+    "entrypoint", ["http", "optional", "cookie-first-optional", "sse", "websocket-cookie", "websocket-query"]
+)
+@pytest.mark.anyio
+async def test_trusted_proxy_credential_isolated_from_native_channels(
+    auth_service: AuthService,
+    auth_settings: AuthSettings,
+    external_source: str,
+    entrypoint: str,
+):
+    """Native cookies and query tokens cannot supply a trusted proxy identity."""
+    from langflow.services.auth import utils as auth_utils
+
+    _enable_trusted_proxy(auth_settings)
+    forged_token = _foreign_external_jwt({"sub": "forged-victim"})
+    proxy_token = _foreign_external_jwt({"sub": "verified-proxy-user"})
+    headers = {"Cookie": f"access_token_lf={forged_token}"}
+    if external_source == "dedicated-header":
+        headers["X-External-Auth"] = f"Bearer {proxy_token}"
+    elif external_source == "configured-cookie":
+        headers["Cookie"] += f"; external-session={proxy_token}"
+    elif external_source == "authorization":
+        auth_settings.EXTERNAL_AUTH_TOKEN_HEADER = "Authorization"  # noqa: S105
+        headers["Authorization"] = f"Bearer {proxy_token}"
+
+    user = _dummy_user(uuid4())
+    materialize = AsyncMock(return_value=user)
+    db = AsyncMock()
+    with (
+        patch("langflow.services.auth.utils._auth_service", return_value=auth_service),
+        patch("langflow.services.auth.utils.get_settings_service", return_value=auth_service.settings),
+        patch("langflow.services.auth.utils.set_authenticated_telemetry_user"),
+        patch.object(
+            auth_service, "_authenticate_with_token", wraps=auth_service._authenticate_with_token
+        ) as native_auth,
+        patch.object(auth_service, "_materialize_external_user", new=materialize),
+        patch.object(auth_service, "_reconcile_verified_external_groups", new=AsyncMock()),
+    ):
+        if entrypoint.startswith("websocket"):
+            query = f"token={forged_token}" if entrypoint == "websocket-query" else ""
+            if query:
+                headers["Cookie"] = headers["Cookie"].replace(f"access_token_lf={forged_token}", "")
+            websocket = WebSocket(
+                {
+                    "type": "websocket",
+                    "path": "/",
+                    "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+                    "query_string": query.encode(),
+                },
+                receive=AsyncMock(),
+                send=AsyncMock(),
+            )
+            attempt = auth_utils.get_current_user_for_websocket(websocket, db=db)
+        else:
+            request = _http_request(headers)
+            if entrypoint == "sse":
+                attempt = auth_utils.get_current_user_for_sse(request, db=db)
+            elif entrypoint == "cookie-first-optional":
+                attempt = auth_utils.get_current_user_optional(request, db=db)
+            else:
+                token = await auth_utils.oauth2_login(request)
+                dependency = auth_utils.get_optional_user if entrypoint == "optional" else auth_utils.get_current_user
+                attempt = dependency(request, token, None, None, db=db)
+
+        if external_source != "missing":
+            assert await attempt is user
+            materialize.assert_awaited_once()
+            assert materialize.await_args.args[0].subject == "verified-proxy-user"
+        elif "optional" in entrypoint:
+            assert await attempt is None
+        else:
+            error_type = WebSocketException if entrypoint.startswith("websocket") else HTTPException
+            with pytest.raises(error_type) as exc_info:
+                await attempt
+            if entrypoint.startswith("websocket"):
+                assert exc_info.value.code == status.WS_1008_POLICY_VIOLATION
+            else:
+                expected_status = status.HTTP_403_FORBIDDEN if entrypoint == "sse" else status.HTTP_401_UNAUTHORIZED
+                assert exc_info.value.status_code == expected_status
+
+    if entrypoint == "websocket-query":
+        native_auth.assert_awaited_once_with(forged_token, db)
+    if external_source == "missing":
+        materialize.assert_not_awaited()

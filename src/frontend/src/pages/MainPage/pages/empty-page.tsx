@@ -5,8 +5,6 @@ import CardsWrapComponent from "@/components/core/cardsWrapComponent";
 import { useStartNewFlow } from "@/components/core/flowBuilderWelcome/hooks/use-start-new-flow";
 import { Button } from "@/components/ui/button";
 import { DotBackgroundDemo } from "@/components/ui/dot-background";
-import { useGetUserData, useUpdateUser } from "@/controllers/API/queries/auth";
-import useAuthStore from "@/stores/authStore";
 import { useFolderStore } from "@/stores/foldersStore";
 import useFileDrop from "../hooks/use-on-file-drop";
 
@@ -18,8 +16,6 @@ export const EmptyPageCommunity = ({
   const { t } = useTranslation();
   const handleFileDrop = useFileDrop(undefined);
   const folders = useFolderStore((state) => state.folders);
-  const { mutate: updateUser } = useUpdateUser();
-  const { mutate: mutateLoggedUser } = useGetUserData();
   const startNewFlow = useStartNewFlow();
 
   return (

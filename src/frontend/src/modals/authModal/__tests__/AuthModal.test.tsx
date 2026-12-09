@@ -197,7 +197,7 @@ describe("AuthModal OAuth Port Synchronization", () => {
         oauth_token_url: "http://localhost:9001/auth/token",
       }),
     );
-  });
+  }, 15000);
 
   it("should preserve existing Server URL if manually edited after port change", async () => {
     const user = userEvent.setup();

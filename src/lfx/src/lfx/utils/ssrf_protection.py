@@ -22,7 +22,10 @@ import functools
 import ipaddress
 import re
 import socket
+from pathlib import Path
 from urllib.parse import urlparse
+
+from sqlalchemy.engine import make_url
 
 from lfx.logging import logger
 from lfx.services.deps import get_settings_service
@@ -117,17 +120,23 @@ def get_allowed_hosts() -> list[str]:
     return []
 
 
-def is_host_allowed(hostname: str, ip: str | None = None) -> bool:
-    """Check if a hostname or IP is in the allowed hosts list.
+def is_host_allowed(hostname: str, ip: str | None = None, allowed_hosts: list[str] | None = None) -> bool:
+    """Check if a hostname or IP matches an allow-list.
 
     Args:
         hostname: Hostname to check
         ip: Optional IP address to check
+        allowed_hosts: Patterns to match against. Defaults to the SSRF allow-list
+            (``LANGFLOW_SSRF_ALLOWED_HOSTS``). Callers that maintain their own
+            operator-controlled list — e.g. the Knowledge Base destination policy in
+            ``lfx.base.knowledge_bases.backends.destination_policy`` — pass it here so the
+            exact-host / wildcard-domain / IP / CIDR matching is not reimplemented.
 
     Returns:
         bool: True if hostname or IP is in the allowed list, False otherwise.
     """
-    allowed_hosts = get_allowed_hosts()
+    if allowed_hosts is None:
+        allowed_hosts = get_allowed_hosts()
     if not allowed_hosts:
         return False
 
@@ -349,15 +358,14 @@ def _validate_hostname_resolution(hostname: str) -> None:
         msg = f"Failed to resolve hostname {hostname}: {e}"
         raise SSRFProtectionError(msg) from e
 
-    # Check if any resolved IP is blocked
+    # Check every resolved IP before accepting the hostname. An allowlisted answer
+    # must not hide a different answer that points to a blocked destination.
     blocked_ips = []
     for ip in resolved_ips:
         # Check if this specific IP is in the allowlist
         if is_host_allowed(hostname, ip):
-            logger.debug("Resolved IP %s for hostname %s is in allowlist, bypassing SSRF checks", ip, hostname)
-            return
-
-        if is_ip_blocked(ip):
+            logger.debug("Resolved IP %s for hostname %s is in allowlist", ip, hostname)
+        elif is_ip_blocked(ip):
             blocked_ips.append(ip)
 
     if blocked_ips:
@@ -365,6 +373,17 @@ def _validate_hostname_resolution(hostname: str) -> None:
             f"Hostname {hostname} resolves to blocked IP address(es): {', '.join(blocked_ips)}. "
             "To allow this hostname, add it to LANGFLOW_SSRF_ALLOWED_HOSTS environment variable."
         )
+        raise SSRFProtectionError(msg)
+
+
+def _validate_raw_url_authority(url: str) -> None:
+    """Reject authority forms that urllib.parse and HTTP clients interpret differently."""
+    # Requests/urllib3 treats a backslash in the authority as a path separator,
+    # while urllib.parse can treat the suffix as the hostname. Reject only the
+    # ambiguous authority form; Requests safely quotes backslashes after it.
+    raw_authority = re.split(r"[/#?]", url.partition("://")[2], maxsplit=1)[0]
+    if "\\" in raw_authority:
+        msg = "URL contains a backslash, which is not permitted"
         raise SSRFProtectionError(msg)
 
 
@@ -398,6 +417,8 @@ def validate_url_for_ssrf(url: str, *, warn_only: bool = False) -> None:
         raise ValueError(msg) from e
 
     try:
+        _validate_raw_url_authority(url)
+
         # Validate scheme (raises SSRFProtectionError for any non-http/https scheme)
         _validate_url_scheme(parsed.scheme)
 
@@ -451,7 +472,7 @@ def is_connector_ssrf_validation_enabled() -> bool:
 
 
 def is_connector_loopback_allowed() -> bool:
-    """Whether a literal loopback host is allowed for CONNECTOR / model-provider URLs.
+    """Whether a literal loopback host is allowed for ordinary CONNECTOR URLs.
 
     Connector and model-provider components routinely target a *local* service — Ollama and
     LM Studio default to ``http://localhost:11434`` / ``http://localhost:1234`` and local vector
@@ -491,6 +512,7 @@ def _connector_url_has_loopback_exemption(url: str) -> bool:
     if not is_ssrf_protection_enabled():
         return False
 
+    _validate_raw_url_authority(url)
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         msg = (
@@ -536,6 +558,41 @@ def validate_connector_url_for_ssrf(url: str) -> None:
     validate_url_for_ssrf(url)
 
 
+def validate_connector_hostname_for_ssrf(hostname: str) -> None:
+    """Apply the connector host policy to SDKs that use non-HTTP connection strings.
+
+    Callers must extract the actual host used by their client library first. Passing only the
+    host avoids interpreting credentials, paths, or a database-specific scheme as an HTTP URL.
+    """
+    if not is_connector_ssrf_validation_enabled() or not is_ssrf_protection_enabled():
+        return
+
+    if not isinstance(hostname, str) or not hostname or any(char.isspace() for char in hostname):
+        msg = "Connector connection string must contain a valid host."
+        raise SSRFProtectionError(msg)
+    if hostname.startswith("[") and hostname.endswith("]"):
+        try:
+            ipaddress.IPv6Address(hostname[1:-1])
+        except ValueError as e:
+            msg = "Connector connection string contains an invalid host."
+            raise SSRFProtectionError(msg) from e
+        hostname = hostname[1:-1]
+    if any(char in hostname for char in "/?#@\\,[]"):
+        msg = "Connector connection string contains an invalid host."
+        raise SSRFProtectionError(msg)
+
+    try:
+        is_ipv6 = isinstance(ipaddress.ip_address(hostname), ipaddress.IPv6Address)
+    except ValueError:
+        if ":" in hostname:
+            msg = "Connector connection string contains an invalid host."
+            raise SSRFProtectionError(msg) from None
+        is_ipv6 = False
+
+    authority = f"[{hostname}]" if is_ipv6 else hostname
+    validate_connector_url_for_ssrf(f"http://{authority}")
+
+
 def validate_and_resolve_connector_url(url: str) -> tuple[str, list[str]]:
     """Validate a connector URL and return IPs for DNS-pinned HTTP clients.
 
@@ -565,6 +622,174 @@ def validate_and_resolve_connector_url(url: str) -> tuple[str, list[str]]:
 # (e.g. sqlite:////etc/passwd, or ATTACH to read/write arbitrary server files).
 _LOCAL_FILE_DB_DIALECTS = frozenset({"sqlite", "duckdb", "access", "shell"})
 
+# SQLAlchemy merges URL query parameters into DBAPI connection arguments after
+# parsing the authority. These keys can replace the validated network target or
+# select a local transport, so tenant-controlled URLs must not supply them.
+_DATABASE_CONNECTION_TARGET_QUERY_KEYS = frozenset(
+    {
+        "addr",
+        "address",
+        "data source",
+        "dsn",
+        "failover_partner",
+        "filedsn",
+        "host",
+        "hostaddr",
+        "network address",
+        "odbc_connect",
+        "port",
+        "server",
+        "unix_socket",
+    }
+)
+
+_DATABASE_LOCAL_FILE_QUERY_KEYS = frozenset(
+    {
+        "allow_local_infile",
+        "allow_local_infile_in_path",
+        "clientcertificate",
+        "clientkey",
+        "client_flag",
+        "client_flags",
+        "default_file",
+        "default_group",
+        "dsn",
+        "filedsn",
+        "local_infile",
+        "odbc_connect",
+        "oci_config_file",
+        "openid_token_file",
+        "option_files",
+        "passfile",
+        "plugin_dir",
+        "querylogfile",
+        "read_default_file",
+        "read_default_group",
+        "savefile",
+        "servercertificate",
+        "servicefile",
+        "ssl_ca",
+        "ssl_capath",
+        "ssl_cert",
+        "ssl_crlpath",
+        "ssl_key",
+        "sslcert",
+        "sslcrl",
+        "sslcrldir",
+        "sslkey",
+        "sslkeylogfile",
+        "sslrootcert",
+        "statslogfile",
+        "tls_fp_list",
+    }
+)
+
+_MYSQL_LOCAL_INFILE_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+_POSTGRES_TLS_FILE_QUERY_KEYS = frozenset({"sslrootcert", "sslcert", "sslkey"})
+_MYSQL_TLS_FILE_QUERY_KEYS = frozenset({"ssl_ca", "ssl_cert", "ssl_key"})
+
+
+def _database_tls_file_keys(dialect: str, driver: str) -> frozenset[str]:
+    """Return only DBAPI options known to read TLS files from the filesystem."""
+    if dialect == "postgresql" and driver in {"", "psycopg", "psycopg2"}:
+        return _POSTGRES_TLS_FILE_QUERY_KEYS
+    if dialect in {"mysql", "mariadb"} and driver in {"", "mysqldb", "pymysql", "mysqlconnector", "mariadbconnector"}:
+        return _MYSQL_TLS_FILE_QUERY_KEYS
+    return frozenset()
+
+
+def _database_tls_files_root() -> Path | None:
+    """Resolve the operator's TLS directory, failing closed for invalid settings."""
+    try:
+        configured = get_settings_service().settings.database_tls_files_dir
+        if configured is None:
+            return None
+        path = Path(configured)
+        if not path.is_absolute() or str(path).startswith("//") or str(path).startswith("\\\\"):
+            return None
+        root = path.resolve(strict=True)
+        return root if root.is_dir() and root != Path(root.anchor) else None
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _is_admin_database_tls_file(value: str, root: Path | None) -> bool:
+    """Check the resolved target so traversal and symlink escapes are refused."""
+    if root is None or value.startswith(("//", "\\\\")):
+        return False
+    try:
+        path = Path(value)
+        if not path.is_absolute():
+            return False
+        target = path.resolve(strict=True)
+        return target.is_relative_to(root) and target.is_file()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+# ODBC drivers accept extensible connection-string attributes. Once either SSRF
+# or local-file policy is active, pass through only documented non-target,
+# non-file options; unknown attributes may be aliases defined by another driver.
+_SAFE_ODBC_QUERY_KEYS = frozenset(
+    {
+        "ansi",
+        "ansinpw",
+        "app",
+        "application name",
+        "applicationintent",
+        "authentication",
+        "autocommit",
+        "autotranslate",
+        "charset",
+        "clientcertificate",
+        "columnencryption",
+        "concatnullyieldsnull",
+        "connectretrycount",
+        "connectretryinterval",
+        "database",
+        "description",
+        "driver",
+        "encrypt",
+        "failoverpartnerspn",
+        "getdataextensions",
+        "hostnameincertificate",
+        "ipaddresspreference",
+        "keepalive",
+        "keepaliveinterval",
+        "keystoreauthentication",
+        "keystoreprincipalid",
+        "keystoresecret",
+        "language",
+        "longasmax",
+        "mars_connection",
+        "multisubnetfailover",
+        "net",
+        "network",
+        "odbc_autotranslate",
+        "pwd",
+        "querylog_on",
+        "querylogtime",
+        "quotedid",
+        "readonly",
+        "regional",
+        "replication",
+        "retryexec",
+        "serverspn",
+        "sslmode",
+        "statslog_on",
+        "timeout",
+        "transparentnetworkipresolution",
+        "trusted_connection",
+        "trustservercertificate",
+        "uid",
+        "unicode_results",
+        "usefmtonly",
+        "user",
+        "wsid",
+    }
+)
+
 
 def validate_database_url_for_ssrf(url: str, *, validate_network_host: bool = True) -> None:
     """Validate a SQLAlchemy database URL against SSRF and local-file access.
@@ -576,8 +801,9 @@ def validate_database_url_for_ssrf(url: str, *, validate_network_host: bool = Tr
       internal/blocked IP — guarded by SSRF protection (``LANGFLOW_SSRF_PROTECTION_ENABLED``,
       default on), so a tenant cannot reach the control-plane DB or other internal services.
     * Local-file-backed dialects (sqlite, duckdb, ...) read/write the server filesystem and
-      are blocked only when ``LANGFLOW_RESTRICT_LOCAL_FILE_ACCESS`` is on (default off), so
-      single-tenant sqlite usage keeps working while multi-tenant deployments can disable it.
+      are blocked when ``LANGFLOW_RESTRICT_LOCAL_FILE_ACCESS`` is on (default on), so a tenant
+      cannot turn a URI like ``sqlite:////etc/passwd`` into an arbitrary file read.
+      Single-tenant deployments can opt out to keep local sqlite/duckdb URLs working.
 
     Args:
         url: The SQLAlchemy database URL to validate.
@@ -596,13 +822,13 @@ def validate_database_url_for_ssrf(url: str, *, validate_network_host: bool = Tr
         return
 
     try:
-        parsed = urlparse(url)
+        parsed = make_url(url)
     except Exception as e:
         msg = f"Invalid database URL format: {e}"
         raise ValueError(msg) from e
 
-    # SQLAlchemy schemes look like "postgresql+psycopg2"; reduce to the dialect.
-    dialect = (parsed.scheme or "").lower().split("+", 1)[0]
+    # SQLAlchemy schemes look like "postgresql+psycopg2"; separate dialect and driver.
+    dialect, _separator, driver = parsed.drivername.lower().partition("+")
     if dialect in _LOCAL_FILE_DB_DIALECTS:
         if file_restricted:
             msg = (
@@ -610,18 +836,85 @@ def validate_database_url_for_ssrf(url: str, *, validate_network_host: bool = Tr
                 "(LANGFLOW_RESTRICT_LOCAL_FILE_ACCESS=true). Use a network database (e.g. postgresql, mysql)."
             )
             raise SSRFProtectionError(msg)
-        # Not restricted: local-file DBs are allowed (single-tenant default).
+        # Not restricted: local-file DBs are allowed (explicit single-tenant opt-out).
         return
+
+    query_items = [(key, value) for key, values in parsed.normalized_query.items() for value in values]
+    query_keys = {key.casefold() for key, _value in query_items}
+
+    # SQLAlchemy's ODBC connector serializes arbitrary query keys directly into
+    # the connection string, and ODBC drivers may define their own aliases.
+    is_odbc = "odbc" in driver or dialect.endswith("odbc") or (dialect == "mssql" and not driver)
+
+    tls_file_keys = _database_tls_file_keys(dialect, driver) if file_restricted and not is_odbc else frozenset()
+    for tls_key in tls_file_keys:
+        if sum(key.casefold() == tls_key for key, _value in query_items) > 1:
+            msg = f"Database URL has duplicate TLS file option {tls_key}."
+            raise SSRFProtectionError(msg)
+    tls_files_root = (
+        _database_tls_files_root() if any(key.casefold() in tls_file_keys for key, _value in query_items) else None
+    )
+
+    local_file_options = sorted(
+        {
+            key.casefold()
+            for key, value in query_items
+            if key.casefold() in _DATABASE_LOCAL_FILE_QUERY_KEYS
+            and (key.casefold() != "clientcertificate" or value.casefold().startswith("file:"))
+            and not (
+                file_restricted
+                and dialect in {"mysql", "mariadb"}
+                and (
+                    (driver == "mysqlconnector" and key.casefold() == "allow_local_infile")
+                    or (driver == "mariadbconnector" and key.casefold() == "local_infile")
+                )
+                and value.casefold() in _MYSQL_LOCAL_INFILE_FALSE_VALUES
+            )
+            and not (key.casefold() in tls_file_keys and _is_admin_database_tls_file(value, tls_files_root))
+        }
+    )
+    if file_restricted and local_file_options:
+        keys = ", ".join(local_file_options)
+        msg = f"Database URL query key(s) {keys} can access the local filesystem and are not permitted."
+        raise SSRFProtectionError(msg)
+
+    # MySQL Connector/Python enables LOAD DATA LOCAL INFILE by default. MariaDB
+    # leaves it to the client-library configuration. Require an explicit false
+    # value that SQLAlchemy coerces to bool before either driver connects.
+    if file_restricted and dialect in {"mysql", "mariadb"} and driver in {"mysqlconnector", "mariadbconnector"}:
+        option = "allow_local_infile" if driver == "mysqlconnector" else "local_infile"
+        values = [value.casefold() for key, value in query_items if key.casefold() == option]
+        if len(values) != 1 or values[0] not in _MYSQL_LOCAL_INFILE_FALSE_VALUES:
+            msg = f"Database URL must explicitly disable {option} when local file access is restricted."
+            raise SSRFProtectionError(msg)
+
+    if ssrf_on:
+        hostname = parsed.host
+        if not hostname:
+            # A network dialect with no host cannot be validated -> fail closed.
+            msg = "Database URL must contain a network host."
+            raise SSRFProtectionError(msg)
+
+        target_overrides = sorted(query_keys & _DATABASE_CONNECTION_TARGET_QUERY_KEYS)
+        if target_overrides:
+            keys = ", ".join(target_overrides)
+            msg = f"Database URL query key(s) {keys} cannot override the validated connection target."
+            raise SSRFProtectionError(msg)
+
+    if is_odbc and (ssrf_on or file_restricted):
+        allowed_odbc_keys = set(_SAFE_ODBC_QUERY_KEYS)
+        if not ssrf_on:
+            allowed_odbc_keys.update(_DATABASE_CONNECTION_TARGET_QUERY_KEYS)
+        if not file_restricted:
+            allowed_odbc_keys.update(_DATABASE_LOCAL_FILE_QUERY_KEYS)
+        unsupported_keys = query_keys - allowed_odbc_keys
+        if unsupported_keys:
+            msg = "Database URL contains an unsupported ODBC query key."
+            raise SSRFProtectionError(msg)
 
     # Network dialect: host SSRF validation only applies when SSRF protection is enabled.
     if not ssrf_on:
         return
-
-    hostname = parsed.hostname
-    if not hostname:
-        # A network dialect with no host cannot be validated -> fail closed.
-        msg = "Database URL must contain a network host."
-        raise SSRFProtectionError(msg)
 
     # Reuse the same allowlist + blocked-range checks as HTTP SSRF validation.
     if _validate_direct_ip_address(hostname):
@@ -710,6 +1003,14 @@ def validate_git_repository_url(url: str) -> None:
     if not is_ssrf_protection_enabled():
         return
 
+    if scheme:
+        _validate_raw_url_authority(url)
+        # Git interprets URL escapes independently. Require a literal authority
+        # so the host checked here matches the transport's destination.
+        if "%" in parsed.netloc:
+            msg = "Percent-encoding in the Git repository URL authority is not permitted."
+            raise SSRFProtectionError(msg)
+
     # scp-like syntax (git@host:path) has no scheme; the host is before the first ':'.
     hostname = (url.split("@", 1)[-1].split(":", 1)[0] or None) if scheme == "" else parsed.hostname
 
@@ -787,6 +1088,8 @@ def validate_and_resolve_url(url: str) -> tuple[str, list[str]]:
         raise ValueError(msg) from e
 
     try:
+        _validate_raw_url_authority(url)
+
         # ============================================================================
         # Step 3: Validate URL scheme (raises SSRFProtectionError for any non-http/https scheme)
         # ============================================================================

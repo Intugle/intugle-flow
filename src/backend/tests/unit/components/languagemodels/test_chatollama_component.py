@@ -3,6 +3,10 @@ import sys
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import pytest
+
+pytest.importorskip("lfx_ollama")
+pytest.importorskip("langchain_ollama")
+
 from langchain_ollama import ChatOllama
 from lfx.base.models.ollama_constants import DEFAULT_OLLAMA_API_URL
 from lfx.components.ollama.ollama import ChatOllamaComponent
@@ -10,9 +14,9 @@ from lfx.schema import Data, DataFrame
 
 from tests.base import ComponentTestBaseWithoutClient
 
-# The component moved into lfx-bundles, so ``ollama.py`` is reachable under several module
+# The component moved into lfx-ollama, so ``ollama.py`` is reachable under several module
 # identities (the ``lfx.components.ollama.ollama`` shim, the canonical
-# ``lfx_bundles.ollama.ollama``, and the runtime ``_lfx_ext.*`` ext-loader copy). Patch on
+# ``lfx_ollama.components.ollama.ollama``, and the runtime ``_lfx_ext.*`` ext-loader copy). Patch on
 # the module the imported class actually lives in: a fixed string target like
 # "lfx.components.ollama.ollama.ChatOllama" misses (mock "called 0 times") when an earlier
 # test in the suite causes the class to resolve to a different identity.
@@ -57,6 +61,13 @@ class TestChatOllamaComponent(ComponentTestBaseWithoutClient):
     def file_names_mapping(self):
         # Provide an empty list or the actual mapping if versioned files exist
         return []
+
+    @pytest.fixture
+    def skipped_outputs(self):
+        return dict.fromkeys(
+            ["text_output", "data_output", "dataframe_output"],
+            "sends the prompt to a running Ollama server",
+        )
 
     @patch.object(_OLLAMA_MODULE, "ChatOllama")
     async def test_build_model(self, mock_chat_ollama, component_class, default_kwargs):

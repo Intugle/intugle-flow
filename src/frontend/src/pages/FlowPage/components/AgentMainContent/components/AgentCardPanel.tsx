@@ -396,6 +396,7 @@ export default function AgentCardPanel({
             placeholder={currentFlow?.description ?? ""}
             value={form.description}
             onChange={(e) => setField("description", e.target.value)}
+            data-testid="agent-card-description"
           />
         </div>
         <div className="flex flex-col gap-1.5">

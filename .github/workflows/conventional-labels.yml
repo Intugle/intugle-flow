@@ -1,10 +1,14 @@
-# Warning, do not check out untrusted code with
-# the pull_request_target event.
-name: Label PRs with Conventional Commits
+# Validate pull request conventions without running with write access.
+name: Validate PR
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize]
   merge_group:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
 
 jobs:
   validate-pr:
@@ -13,17 +17,11 @@ jobs:
     steps:
       - name: Validate the pull request
         id: validate
-        uses: Namchee/conventional-pr@v0.15.6
+        uses: Namchee/conventional-pr@v0.16.0
         with:
           access_token: ${{ secrets.GITHUB_TOKEN }}
           issue: false
+          timeout: 15
 
-  label:
-    needs: validate-pr
-    name: Label PR
-    runs-on: ubuntu-latest
-    if: ${{ github.event.pull_request.user.type != 'Bot'}}
-    steps:
-      - uses: bcoe/conventional-release-labels@v1
-        with:
-          type_labels: '{"feat": "enhancement","fix": "bug","docs": "documentation","style": "style","refactor": "refactor","perf": "performance","test": "test","chore": "chore","build": "build"}'
+# Release labels are applied by conventional-labels-on-validation.yml after
+# this read-only workflow succeeds.

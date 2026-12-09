@@ -6,6 +6,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { getKnowledgeBaseBackendLabel } from "@/pages/MainPage/pages/knowledgePage/utils/backendMetadata";
 import { cn } from "@/utils/utils";
 import { formatDate } from "../helpers";
 import { ALL_SESSIONS_VALUE } from "../hooks/useMemorySessionResolver";
@@ -130,6 +131,19 @@ export function MemoryDetails({
                     </span>
                   </div>
                 )}
+                {memory.backend_type && (
+                  <div className="flex flex-col gap-0.5">
+                    <span className="font-medium text-muted-foreground">
+                      {t("memory.backendLabel")}
+                    </span>
+                    <span className="text-foreground">
+                      {getKnowledgeBaseBackendLabel(
+                        memory.backend_type,
+                        memory.backend_config,
+                      )}
+                    </span>
+                  </div>
+                )}
                 {memory.batch_size > 1 && (
                   <div className="flex flex-col gap-0.5">
                     <span className="font-medium text-muted-foreground">
@@ -174,6 +188,8 @@ export function MemoryDetails({
         </div>
 
         <MemoryKnowledgeBaseSection
+          storageState={memory.storage_state}
+          storageKbId={memory.storage_kb_id}
           docsData={docsData}
           docsLoading={docsLoading}
           fetchNextMessagesPage={fetchNextMessagesPage}

@@ -1,19 +1,21 @@
 import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { GRADIENT_CLASS_DISABLED } from "@/constants/constants";
+import { BASE_URL_API } from "@/customization/config-constants";
 import { customGetHostProtocol } from "@/customization/utils/custom-get-host-protocol";
 import useAlertStore from "@/stores/alertStore";
 import useFlowStore from "@/stores/flowStore";
 import { cn } from "../../../../../utils/utils";
 import IconComponent from "../../../../common/genericIconComponent";
 import { Input } from "../../../../ui/input";
+import { getNodeScopedDomId } from "../../helpers/get-node-scoped-dom-id";
 import type { InputProps, TextAreaComponentType } from "../../types";
 
 const BACKEND_URL = "BACKEND_URL";
 const MCP_SSE_VALUE = "MCP_SSE";
 const { protocol, host } = customGetHostProtocol();
-const URL_WEBHOOK = `${protocol}//${host}/api/v1/webhook/`;
-const URL_MCP_SSE = `${protocol}//${host}/api/v1/mcp/sse`;
+const URL_WEBHOOK = `${protocol}//${host}${BASE_URL_API}webhook/`;
+const URL_MCP_SSE = `${protocol}//${host}${BASE_URL_API}mcp/sse`;
 
 const inputClasses = {
   base: ({ isFocused }: { isFocused: boolean }) =>
@@ -60,7 +62,9 @@ export default function CopyFieldAreaComponent({
   handleOnNewValue,
   editNode = false,
   id = "",
+  nodeId,
   showParameter = true,
+  ariaLabelledBy,
 }: InputProps<string, TextAreaComponentType>): JSX.Element | null {
   const { t } = useTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -156,12 +160,13 @@ export default function CopyFieldAreaComponent({
       <Input
         onFocus={() => setIsFocused(true)}
         onBlur={() => setIsFocused(false)}
-        id={id}
+        id={getNodeScopedDomId(id, nodeId)}
         data-testid={id}
         value={valueToRender}
         onChange={handleInputChange}
         className={cn(getInputClassName())}
-        aria-label={valueToRender}
+        aria-label={!ariaLabelledBy ? valueToRender : undefined}
+        aria-labelledby={ariaLabelledBy}
         ref={inputRef}
         type="text"
         disabled

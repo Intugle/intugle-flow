@@ -6,7 +6,6 @@ import MultiselectComponent from "@/components/core/parameterRenderComponent/com
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { ProviderVariable } from "@/constants/providerConstants";
-import { customOpenNewTab } from "@/customization/utils/custom-open-new-tab";
 import useAlertStore from "@/stores/alertStore";
 import DisconnectWarning from "./DisconnectWarning";
 import type { Provider } from "./types";
@@ -100,6 +99,7 @@ const ProviderConfigurationForm = ({
   isFetchingAfterDisconnect,
 }: ProviderConfigurationFormProps) => {
   const { t } = useTranslation();
+  const [isExpanded, setIsExpanded] = useState(true);
   const [showDisconnectWarning, setShowDisconnectWarning] = useState(false);
   const [editingSecret, setEditingSecret] = useState<Record<string, boolean>>(
     {},
@@ -129,9 +129,17 @@ const ProviderConfigurationForm = ({
   if (!selectedProvider) return null;
 
   return (
-    <div className="flex flex-col gap-1 px-4 pt-4">
-      <div className="flex flex-row gap-1 min-w-[300px]">
-        <span className="text-[13px] font-semibold mr-auto">
+    <details
+      className="group/configuration px-4 pt-4"
+      data-testid="provider-configuration-disclosure"
+      open={isExpanded}
+      onToggle={(event) => setIsExpanded(event.currentTarget.open)}
+    >
+      <summary
+        className="mb-1 flex cursor-pointer list-none items-center gap-2 rounded-sm text-[13px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden"
+        data-testid="provider-configuration-summary"
+      >
+        <span id="provider-single-variable-label" className="mr-auto">
           {isSingleVariableProvider ? (
             <>
               {providerVariables[0].variable_name}
@@ -143,23 +151,34 @@ const ProviderConfigurationForm = ({
             `${selectedProvider.provider || t("modelProviders.unknownProvider")} ${requiresConfiguration && ` ${t("modelProviders.configuration")}`}`
           )}
         </span>
-      </div>
-      <span className="text-[13px] text-muted-foreground pt-1 pb-2">
+        <ForwardedIconComponent
+          name="ChevronDown"
+          ariaHidden
+          className="h-4 w-4 shrink-0 transition-transform group-open/configuration:rotate-180"
+        />
+      </summary>
+      <span className="block text-[13px] text-muted-foreground pt-1 pb-2">
         {requiresConfiguration ? (
           <>
             {t("modelProviders.configurePrefix")}{" "}
-            <span
-              className="underline cursor-pointer hover:text-primary"
-              onClick={() => {
-                if (selectedProvider.api_docs_url) {
-                  customOpenNewTab(selectedProvider.api_docs_url);
-                }
-              }}
-            >
-              {t("modelProviders.credentialsLink", {
-                provider: selectedProvider.provider,
-              })}
-            </span>{" "}
+            {selectedProvider.api_docs_url ? (
+              <a
+                href={selectedProvider.api_docs_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline hover:text-primary rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+              >
+                {t("modelProviders.credentialsLink", {
+                  provider: selectedProvider.provider,
+                })}
+              </a>
+            ) : (
+              <span>
+                {t("modelProviders.credentialsLink", {
+                  provider: selectedProvider.provider,
+                })}
+              </span>
+            )}{" "}
             {t("modelProviders.toEnableModels")}
           </>
         ) : (
@@ -176,11 +195,27 @@ const ProviderConfigurationForm = ({
             const isConfigured = isVariableConfigured(variable.variable_key);
             const hasNewValue = variableValues[variable.variable_key]?.trim();
             const isEditing = editingSecret[variable.variable_key];
+            const inputId = `provider-variable-${variable.variable_key}`;
+            // Single-variable providers render their only label as the form
+            // heading, so the control is named via aria-labelledby instead.
+            const labelId = isSingleVariableProvider
+              ? "provider-single-variable-label"
+              : `provider-variable-label-${variable.variable_key}`;
 
             return (
               <div key={variable.variable_key} className="flex flex-col gap-1">
                 {!isSingleVariableProvider && (
-                  <label className="text-[12px] font-medium text-muted-foreground">
+                  <label
+                    id={labelId}
+                    // The options branch renders a multiselect with no id —
+                    // only the text-input branch has a target for htmlFor.
+                    htmlFor={
+                      variable.options && variable.options.length > 0
+                        ? undefined
+                        : inputId
+                    }
+                    className="text-[12px] font-medium text-muted-foreground"
+                  >
                     {variable.variable_name}
                     {variable.required && (
                       <span className="text-destructive ml-1">*</span>
@@ -192,6 +227,7 @@ const ProviderConfigurationForm = ({
                   <div className="relative">
                     <MultiselectComponent
                       id={variable.variable_key}
+                      ariaLabelledBy={labelId}
                       editNode={false}
                       disabled={isSaving || isDeleting}
                       value={
@@ -255,6 +291,19 @@ const ProviderConfigurationForm = ({
                 ) : (
                   // Render input for text/secret variables
                   <Input
+                    id={inputId}
+                    aria-labelledby={
+                      isSingleVariableProvider ? labelId : undefined
+                    }
+                    aria-invalid={
+                      (validationState === "invalid" && variable.required) ||
+                      undefined
+                    }
+                    aria-describedby={
+                      validationState === "invalid" && validationError
+                        ? "provider-validation-error"
+                        : undefined
+                    }
                     data-testid={`provider-variable-input-${variable.variable_key}`}
                     placeholder={getPlaceholder(
                       variable.variable_name,
@@ -326,12 +375,22 @@ const ProviderConfigurationForm = ({
               </div>
             );
           })}
+          {validationState === "invalid" && validationError && (
+            <p
+              id="provider-validation-error"
+              role="alert"
+              className="field-invalid static"
+            >
+              {validationError}
+            </p>
+          )}
           {/* Save button */}
           <div className="flex justify-end mt-2 gap-2">
             {selectedProvider.is_enabled && (
               <Button
                 variant="destructive"
                 size="sm"
+                data-testid="provider-disconnect-button"
                 onClick={() => setShowDisconnectWarning(true)}
                 loading={isDeleting || isFetchingAfterDisconnect}
                 disabled={isDeleting || isFetchingAfterDisconnect || isSaving}
@@ -342,6 +401,7 @@ const ProviderConfigurationForm = ({
             <Button
               onClick={onSave}
               size="sm"
+              data-testid="provider-save-button"
               loading={isLoading || isFetchingModels}
               disabled={!canSave || isLoading || isFetchingModels}
             >
@@ -371,6 +431,7 @@ const ProviderConfigurationForm = ({
           {selectedProvider.is_enabled && (
             <Button
               variant="destructive"
+              data-testid="provider-deactivate-button"
               onClick={() => setShowDisconnectWarning(true)}
               disabled={isDeleting || isPending}
             >
@@ -397,9 +458,8 @@ const ProviderConfigurationForm = ({
           setShowDisconnectWarning(false);
         }}
         isLoading={isDeleting}
-        className="absolute inset-0 m-4 bg-background z-50 border-destructive border h-[165px]"
       />
-    </div>
+    </details>
   );
 };
 

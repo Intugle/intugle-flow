@@ -110,13 +110,14 @@ jobs:
       skipped: ${{ steps.version.outputs.skipped }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Setup Environment
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.0.0
         with:
+          version: latest-known
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           python-version: "3.13"
@@ -171,13 +172,14 @@ jobs:
       skipped: ${{ steps.version.outputs.skipped }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Setup Environment
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.0.0
         with:
+          version: latest-known
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           python-version: "3.13"
@@ -229,6 +231,7 @@ jobs:
     needs: [determine-base-version]
     if: ${{ inputs.release_type == 'base' && needs.determine-base-version.outputs.skipped == 'false' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -239,13 +242,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Download release wheel artifacts
         if: ${{ inputs.release_artifacts }}
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: .release-artifacts
@@ -264,52 +267,59 @@ jobs:
           docker buildx prune -af || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.TEMP_GHCR_TOKEN}}
 
       - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
-          file: ./docker/build_and_push_base.Dockerfile
+          build-args: |
+            BASE_VERSION=${{ needs.determine-base-version.outputs.version }}
+          file: ./docker/build_and_push.Dockerfile
+          target: base
           tags: ${{ steps.tags.outputs.docker_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
       - name: Build and push to GitHub Container Registry
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
-          file: ./docker/build_and_push_base.Dockerfile
+          build-args: |
+            BASE_VERSION=${{ needs.determine-base-version.outputs.version }}
+          file: ./docker/build_and_push.Dockerfile
+          target: base
           tags: ${{ steps.tags.outputs.ghcr_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
   build-main:
     name: Build Main Package
     needs: [determine-main-version]
     if: ${{ inputs.release_type == 'main' && needs.determine-main-version.outputs.skipped == 'false' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -320,13 +330,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Download release wheel artifacts
         if: ${{ inputs.release_artifacts }}
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: .release-artifacts
@@ -345,52 +355,61 @@ jobs:
           docker buildx prune -af || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.TEMP_GHCR_TOKEN}}
 
       - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
+          build-args: |
+            MAIN_VERSION=${{ needs.determine-main-version.outputs.version }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
           file: ./docker/build_and_push.Dockerfile
+          target: full
           tags: ${{ steps.tags.outputs.docker_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
       - name: Build and push to GitHub Container Registry
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
+          build-args: |
+            MAIN_VERSION=${{ needs.determine-main-version.outputs.version }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
           file: ./docker/build_and_push.Dockerfile
+          target: full
           tags: ${{ steps.tags.outputs.ghcr_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
   build-main-backend:
     name: Build Main Backend Package
     needs: [determine-main-version]
     if: ${{ inputs.release_type == 'main-backend' && needs.determine-main-version.outputs.skipped == 'false' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -401,9 +420,17 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+
+      - name: Download release wheel artifacts
+        if: ${{ inputs.release_artifacts }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: .release-artifacts
+          merge-multiple: true
 
       - name: Set tags
         id: tags
@@ -418,56 +445,57 @@ jobs:
           docker buildx prune -af || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
           build-args: |
-            LANGFLOW_IMAGE=langflowai/langflow:${{ needs.determine-main-version.outputs.version }}-${{ matrix.arch }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
           file: ./docker/build_and_push_backend.Dockerfile
           tags: ${{ steps.tags.outputs.docker_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.TEMP_GHCR_TOKEN}}
 
       - name: Build and push to GitHub Container Registry
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
           build-args: |
-            LANGFLOW_IMAGE=ghcr.io/langflow-ai/langflow:${{ needs.determine-main-version.outputs.version }}-${{ matrix.arch }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
           file: ./docker/build_and_push_backend.Dockerfile
           tags: ${{ steps.tags.outputs.ghcr_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
   build-main-frontend:
     name: Build Main Frontend Package
     needs: [determine-main-version]
     if: ${{ inputs.release_type == 'main-frontend' && needs.determine-main-version.outputs.skipped == 'false' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -478,7 +506,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
@@ -495,17 +523,17 @@ jobs:
           docker buildx prune -af || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
@@ -513,19 +541,19 @@ jobs:
           tags: ${{ steps.tags.outputs.docker_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.TEMP_GHCR_TOKEN}}
 
       - name: Build and push to GitHub Container Registry
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
@@ -533,14 +561,15 @@ jobs:
           tags: ${{ steps.tags.outputs.ghcr_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
   build-main-ep:
     name: Build Main EP Package
     needs: [determine-main-version]
     if: ${{ inputs.release_type == 'main-ep' && needs.determine-main-version.outputs.skipped == 'false' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -551,13 +580,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Download release wheel artifacts
         if: ${{ inputs.release_artifacts }}
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: .release-artifacts
@@ -576,52 +605,59 @@ jobs:
           docker buildx prune -af || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.TEMP_GHCR_TOKEN}}
 
       - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
+          build-args: |
+            MAIN_VERSION=${{ needs.determine-main-version.outputs.version }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
           file: ./docker/build_and_push_ep.Dockerfile
           tags: ${{ steps.tags.outputs.docker_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
       - name: Build and push to GitHub Container Registry
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
+          build-args: |
+            MAIN_VERSION=${{ needs.determine-main-version.outputs.version }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
           file: ./docker/build_and_push_ep.Dockerfile
           tags: ${{ steps.tags.outputs.ghcr_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
   build-main-all:
     name: Build Main All Package
     needs: [determine-main-version]
     if: ${{ inputs.release_type == 'main-all' && needs.determine-main-version.outputs.skipped == 'false' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -632,13 +668,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Download release wheel artifacts
         if: ${{ inputs.release_artifacts }}
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: .release-artifacts
@@ -657,49 +693,63 @@ jobs:
           docker buildx prune -af || true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.TEMP_GHCR_TOKEN}}
 
       - name: Build and push to Docker Hub
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
-          file: ./docker/build_and_push_with_extras.Dockerfile
+          build-args: |
+            MAIN_VERSION=${{ needs.determine-main-version.outputs.version }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
+          file: ./docker/build_and_push.Dockerfile
+          target: full-bundles
           tags: ${{ steps.tags.outputs.docker_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
       - name: Build and push to GitHub Container Registry
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ inputs.push_to_registry }}
-          file: ./docker/build_and_push_with_extras.Dockerfile
+          build-args: |
+            MAIN_VERSION=${{ needs.determine-main-version.outputs.version }}
+            BASE_VERSION=${{ needs.determine-main-version.outputs.version }}
+          file: ./docker/build_and_push.Dockerfile
+          target: full-bundles
           tags: ${{ steps.tags.outputs.ghcr_tags }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ github.job }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ github.job }}-${{ matrix.arch }}
 
   create-manifest:
     name: Create Multi-Arch Manifest
+    # Recheck registry history under a shared lock so concurrent releases cannot
+    # promote an older version after a newer release has published its manifests.
+    concurrency:
+      group: docker-release-manifest-${{ inputs.release_type }}
+      cancel-in-progress: false
+      queue: max
     needs:
       [
         build-base,
@@ -715,9 +765,51 @@ jobs:
     if: ${{ always() && inputs.push_to_registry && (needs.build-base.result == 'success' || needs.build-main.result == 'success' || needs.build-main-backend.result == 'success' || needs.build-main-frontend.result == 'success' || needs.build-main-ep.result == 'success' || needs.build-main-all.result == 'success') }}
     steps:
       - name: Check out the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+
+      - name: Setup Environment
+        uses: astral-sh/setup-uv@v10.0.0
+        with:
+          version: latest-known
+          python-version: "3.13"
+
+      - name: Determine latest promotion
+        id: latest
+        env:
+          BASE_VERSION: ${{ needs.determine-base-version.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          MAIN_VERSION: ${{ needs.determine-main-version.outputs.version }}
+          PRE_RELEASE: ${{ inputs.pre_release }}
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRE_RELEASE" == "true" ]]; then
+            echo "promote_latest=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          repository="langflowai/langflow"
+          prefix=""
+          version="$MAIN_VERSION"
+          case "$RELEASE_TYPE" in
+            base) prefix="base-"; version="$BASE_VERSION" ;;
+            main) ;;
+            main-backend | main-frontend | main-ep | main-all)
+              repository="langflowai/langflow-${RELEASE_TYPE#main-}"
+              ;;
+            *) echo "Invalid release type: $RELEASE_TYPE" >&2; exit 1 ;;
+          esac
+
+          # Fetch every page before comparing. A failed lookup stops publication
+          # rather than treating a partial tag list as permission to move latest.
+          docker_tags="$(bash ./scripts/ci/fetch_docker_hub_tags.sh "$repository" --all-pages)"
+          promote_latest="$(printf '%s\n' "$docker_tags" | uv run --no-project --with packaging python \
+            ./scripts/ci/docker_latest_tags.py "$version" --prefix "$prefix")"
+          echo "Promote ${repository}:${prefix}latest for ${version}: ${promote_latest}"
+          echo "promote_latest=$promote_latest" >> "$GITHUB_OUTPUT"
 
       - name: Get version
         id: version
@@ -737,14 +829,14 @@ jobs:
         env:
           BASE_VERSION: ${{ needs.determine-base-version.outputs.version }}
           MAIN_VERSION: ${{ needs.determine-main-version.outputs.version }}
-          PRE_RELEASE: ${{ inputs.pre_release }}
+          PROMOTE_LATEST: ${{ steps.latest.outputs.promote_latest }}
           RELEASE_TYPE: ${{ inputs.release_type }}
         run: |
           version="$MAIN_VERSION"
           case "$RELEASE_TYPE" in
             "base")
               version="$BASE_VERSION"
-              if [[ "$PRE_RELEASE" == "true" ]]; then
+              if [[ "$PROMOTE_LATEST" != "true" ]]; then
                 echo "final_tags=langflowai/langflow:base-${version},ghcr.io/langflow-ai/langflow:base-${version}" >> $GITHUB_OUTPUT
               else
                 echo "final_tags=langflowai/langflow:base-${version},langflowai/langflow:base-latest,ghcr.io/langflow-ai/langflow:base-${version},ghcr.io/langflow-ai/langflow:base-latest" >> $GITHUB_OUTPUT
@@ -753,7 +845,7 @@ jobs:
               echo "ghcr_arch_base=ghcr.io/langflow-ai/langflow:base-${version}" >> $GITHUB_OUTPUT
               ;;
             "main")
-              if [[ "$PRE_RELEASE" == "true" ]]; then
+              if [[ "$PROMOTE_LATEST" != "true" ]]; then
                 echo "final_tags=langflowai/langflow:${version},ghcr.io/langflow-ai/langflow:${version}" >> $GITHUB_OUTPUT
               else
                 echo "final_tags=langflowai/langflow:${version},langflowai/langflow:latest,ghcr.io/langflow-ai/langflow:${version},ghcr.io/langflow-ai/langflow:latest" >> $GITHUB_OUTPUT
@@ -762,7 +854,7 @@ jobs:
               echo "ghcr_arch_base=ghcr.io/langflow-ai/langflow:${version}" >> $GITHUB_OUTPUT
               ;;
             "main-backend")
-              if [[ "$PRE_RELEASE" == "true" ]]; then
+              if [[ "$PROMOTE_LATEST" != "true" ]]; then
                 echo "final_tags=langflowai/langflow-backend:${version},ghcr.io/langflow-ai/langflow-backend:${version}" >> $GITHUB_OUTPUT
               else
                 echo "final_tags=langflowai/langflow-backend:${version},langflowai/langflow-backend:latest,ghcr.io/langflow-ai/langflow-backend:${version},ghcr.io/langflow-ai/langflow-backend:latest" >> $GITHUB_OUTPUT
@@ -771,7 +863,7 @@ jobs:
               echo "ghcr_arch_base=ghcr.io/langflow-ai/langflow-backend:${version}" >> $GITHUB_OUTPUT
               ;;
             "main-frontend")
-              if [[ "$PRE_RELEASE" == "true" ]]; then
+              if [[ "$PROMOTE_LATEST" != "true" ]]; then
                 echo "final_tags=langflowai/langflow-frontend:${version},ghcr.io/langflow-ai/langflow-frontend:${version}" >> $GITHUB_OUTPUT
               else
                 echo "final_tags=langflowai/langflow-frontend:${version},langflowai/langflow-frontend:latest,ghcr.io/langflow-ai/langflow-frontend:${version},ghcr.io/langflow-ai/langflow-frontend:latest" >> $GITHUB_OUTPUT
@@ -780,7 +872,7 @@ jobs:
               echo "ghcr_arch_base=ghcr.io/langflow-ai/langflow-frontend:${version}" >> $GITHUB_OUTPUT
               ;;
             "main-ep")
-              if [[ "$PRE_RELEASE" == "true" ]]; then
+              if [[ "$PROMOTE_LATEST" != "true" ]]; then
                 echo "final_tags=langflowai/langflow-ep:${version},ghcr.io/langflow-ai/langflow-ep:${version}" >> $GITHUB_OUTPUT
               else
                 echo "final_tags=langflowai/langflow-ep:${version},langflowai/langflow-ep:latest,ghcr.io/langflow-ai/langflow-ep:${version},ghcr.io/langflow-ai/langflow-ep:latest" >> $GITHUB_OUTPUT
@@ -789,7 +881,7 @@ jobs:
               echo "ghcr_arch_base=ghcr.io/langflow-ai/langflow-ep:${version}" >> $GITHUB_OUTPUT
               ;;
             "main-all")
-              if [[ "$PRE_RELEASE" == "true" ]]; then
+              if [[ "$PROMOTE_LATEST" != "true" ]]; then
                 echo "final_tags=langflowai/langflow-all:${version},ghcr.io/langflow-ai/langflow-all:${version}" >> $GITHUB_OUTPUT
               else
                 echo "final_tags=langflowai/langflow-all:${version},langflowai/langflow-all:latest,ghcr.io/langflow-ai/langflow-all:${version},ghcr.io/langflow-ai/langflow-all:latest" >> $GITHUB_OUTPUT
@@ -805,14 +897,14 @@ jobs:
 
       - name: Login to Docker Hub
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Login to GitHub Container Registry
         if: ${{ inputs.push_to_registry }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

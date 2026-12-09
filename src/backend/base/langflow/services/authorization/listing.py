@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from sqlalchemy import Select
-from sqlmodel import col, or_
+from lfx.services.authorization.base import ResourceVisibilityScope
+from sqlalchemy import Select, and_, false
+from sqlmodel import col, or_, select
 
 from langflow.services.authorization.actions import FlowAction
 from langflow.services.authorization.guards import (
     _api_key_scopes_require_plugin_enforcement,
     _auth_context,
     _coerce_action,
+    should_apply_owner_override,
 )
 from langflow.services.deps import get_authorization_service, get_settings_service
 
@@ -149,6 +151,46 @@ async def visible_id_prefilter(
     )
 
 
+async def visible_scope_prefilter(
+    user: User | UserRead,
+    *,
+    resource_type: str,
+    domain: str = "*",
+    act: FlowAction | str = FlowAction.READ,
+) -> ResourceVisibilityScope | None:
+    """Return a compact SQL visibility scope, or ``None`` for the OSS fallback.
+
+    Unlike :func:`visible_id_prefilter`, this hook can represent global,
+    workspace, and project wildcard grants without materializing every matching
+    resource UUID. The base service adapts legacy concrete-ID plugins.
+    """
+    settings = get_settings_service()
+    if not settings.auth_settings.AUTHZ_ENABLED:
+        return None
+    authz = get_authorization_service()
+    get_visibility = getattr(authz, "get_resource_visibility", None)
+    if get_visibility is not None:
+        return await get_visibility(
+            user_id=getattr(user, "id", None),
+            resource_type=resource_type,
+            domain=domain,
+            act=_coerce_action(act),
+            context=_auth_context(user),
+        )
+
+    # Compatibility for duck-typed services that predate the new base method.
+    visible_ids = await authz.list_visible_resource_ids(
+        user_id=getattr(user, "id", None),
+        resource_type=resource_type,
+        domain=domain,
+        act=_coerce_action(act),
+        context=_auth_context(user),
+    )
+    if visible_ids is None:
+        return None
+    return ResourceVisibilityScope(resource_ids=tuple(visible_ids))
+
+
 def restrict_to_owned_or_visible(
     stmt: StatementT,
     *,
@@ -180,3 +222,220 @@ def restrict_to_owned_or_visible(
     only when that returned a concrete list (``None`` keeps today's behavior).
     """
     return stmt.where(or_(col(id_column).in_(list(visible_ids)), owner_clause))
+
+
+async def apply_owned_or_visible_prefilter(
+    stmt: StatementT,
+    *,
+    id_column: InstrumentedAttribute,
+    owner_clause: ColumnElement[bool],
+    visible_ids: Sequence[UUID],
+) -> StatementT:
+    """Apply a concrete visible-id prefilter, respecting owner override.
+
+    When :func:`should_apply_owner_override` is true, delegates to
+    :func:`restrict_to_owned_or_visible` (owner ⊕ ``visible_ids``). When override
+    is off, constrains to ``visible_ids`` alone.
+    """
+    if await should_apply_owner_override():
+        return restrict_to_owned_or_visible(
+            stmt,
+            id_column=id_column,
+            owner_clause=owner_clause,
+            visible_ids=visible_ids,
+        )
+    return stmt.where(col(id_column).in_(list(visible_ids)))
+
+
+def _project_scope_exclusion_clause(
+    *,
+    project_column: InstrumentedAttribute,
+    excluded_project_ids: Sequence[UUID],
+    exclude_personal_projects: bool,
+) -> ColumnElement[bool] | None:
+    """Exclude projects from broad grants without binding personal-project IDs."""
+    allowed: list[ColumnElement[bool]] = []
+    if excluded_project_ids:
+        allowed.append(col(project_column).not_in(excluded_project_ids))
+    if exclude_personal_projects:
+        from langflow.services.database.models.folder.model import Folder
+
+        # Match the parent by its primary key without binding personal-project
+        # IDs as parameters. The alias also handles outer queries selecting Folder.
+        personal_project = Folder.__table__.alias("personal_project")
+        is_personal_project = (
+            select(personal_project.c.id)
+            .where(personal_project.c.id == col(project_column), personal_project.c.is_personal.is_(True))
+            .correlate_except(personal_project)
+            .exists()
+        )
+        allowed.append(~is_personal_project)
+    return or_(col(project_column).is_(None), and_(*allowed)) if allowed else None
+
+
+def _owned_or_granted(
+    stmt: StatementT,
+    *,
+    id_column: InstrumentedAttribute,
+    owner_clause: ColumnElement[bool],
+    grant_clauses: list[ColumnElement[bool]],
+    excluded_resource_ids: Sequence[UUID],
+) -> StatementT:
+    """Admit owned rows plus granted rows, minus per-resource exceptions.
+
+    Exceptions only ever subtract role/scope-derived access, so an owned row
+    stays visible even if it also carries one.
+    """
+    if not grant_clauses:
+        return stmt.where(owner_clause)
+    granted = or_(*grant_clauses)
+    if excluded_resource_ids:
+        granted = and_(granted, col(id_column).not_in(excluded_resource_ids))
+    return stmt.where(or_(owner_clause, granted))
+
+
+def restrict_to_owned_or_visible_scope(
+    stmt: StatementT,
+    *,
+    id_column: InstrumentedAttribute,
+    owner_clause: ColumnElement[bool],
+    visibility: ResourceVisibilityScope,
+    workspace_column: InstrumentedAttribute | None = None,
+    workspace_expression: ColumnElement[Any] | None = None,
+    project_column: InstrumentedAttribute | None = None,
+) -> StatementT:
+    """Apply owner, concrete-ID, workspace, and project visibility before pagination."""
+    excluded = visibility.excluded_resource_ids
+
+    if visibility.all_resources:
+        global_project_allowed = (
+            _project_scope_exclusion_clause(
+                project_column=project_column,
+                excluded_project_ids=visibility.excluded_global_project_ids,
+                exclude_personal_projects=visibility.exclude_personal_projects,
+            )
+            if project_column is not None
+            else None
+        )
+        if global_project_allowed is None:
+            if not excluded:
+                return stmt
+            # A global wildcard, minus specific per-resource exceptions.
+            return stmt.where(or_(owner_clause, col(id_column).not_in(excluded)))
+        # Ownership, exact grants, and explicit project roles remain additive.
+        # Folderless resources remain visible through a global role.
+        global_grants: list[ColumnElement[bool]] = [global_project_allowed]
+        if visibility.resource_ids:
+            global_grants.append(col(id_column).in_(visibility.resource_ids))
+        if visibility.project_ids:
+            global_grants.append(col(project_column).in_(visibility.project_ids))
+        return _owned_or_granted(
+            stmt,
+            id_column=id_column,
+            owner_clause=owner_clause,
+            grant_clauses=global_grants,
+            excluded_resource_ids=excluded,
+        )
+
+    grants: list[ColumnElement[bool]] = []
+    if visibility.resource_ids:
+        grants.append(col(id_column).in_(visibility.resource_ids))
+    resolved_workspace = workspace_expression
+    if resolved_workspace is None and workspace_column is not None:
+        resolved_workspace = col(workspace_column)
+    workspace_project_allowed = (
+        _project_scope_exclusion_clause(
+            project_column=project_column,
+            excluded_project_ids=visibility.excluded_workspace_project_ids,
+            exclude_personal_projects=visibility.exclude_personal_projects,
+        )
+        if project_column is not None
+        else None
+    )
+    if resolved_workspace is not None and visibility.workspace_ids:
+        workspace_clause = resolved_workspace.in_(visibility.workspace_ids)
+        if workspace_project_allowed is not None:
+            workspace_clause = and_(workspace_clause, workspace_project_allowed)
+        grants.append(workspace_clause)
+    if resolved_workspace is not None and project_column is not None and visibility.include_unassigned_workspace:
+        # The logical unassigned workspace contains projects whose stored
+        # workspace is NULL; it does not contain folderless/workspace-less
+        # resources. Requiring a concrete project keeps list filtering aligned
+        # with direct authorization, which resolves this scope through the
+        # resource's project relation.
+        unassigned_project_allowed = col(project_column).is_not(None)
+        if workspace_project_allowed is not None:
+            unassigned_project_allowed = and_(unassigned_project_allowed, workspace_project_allowed)
+        workspace_clause = and_(resolved_workspace.is_(None), unassigned_project_allowed)
+        grants.append(workspace_clause)
+    if project_column is not None and visibility.project_ids:
+        grants.append(col(project_column).in_(visibility.project_ids))
+    return _owned_or_granted(
+        stmt,
+        id_column=id_column,
+        owner_clause=owner_clause,
+        grant_clauses=grants,
+        excluded_resource_ids=excluded,
+    )
+
+
+async def apply_owned_or_visible_scope_prefilter(
+    stmt: StatementT,
+    *,
+    id_column: InstrumentedAttribute,
+    owner_clause: ColumnElement[bool],
+    visibility: ResourceVisibilityScope,
+    workspace_column: InstrumentedAttribute | None = None,
+    workspace_expression: ColumnElement[Any] | None = None,
+    project_column: InstrumentedAttribute | None = None,
+) -> StatementT:
+    """Apply a structured visibility prefilter, respecting owner override."""
+    effective_owner_clause = owner_clause if await should_apply_owner_override() else false()
+    return restrict_to_owned_or_visible_scope(
+        stmt,
+        id_column=id_column,
+        owner_clause=effective_owner_clause,
+        visibility=visibility,
+        workspace_column=workspace_column,
+        workspace_expression=workspace_expression,
+        project_column=project_column,
+    )
+
+
+def resource_visible_in_scope(
+    *,
+    resource_id: UUID,
+    visibility: ResourceVisibilityScope,
+    workspace_id: UUID | None = None,
+    project_id: UUID | None = None,
+    project_is_personal: bool | None = None,
+) -> bool:
+    """Evaluate a scope, requiring project privacy metadata when exclusion is enabled.
+
+    Does not consider ownership — callers evaluate that separately.
+    ``excluded_resource_ids`` (a plugin-level per-resource exception) wins over
+    every grant mechanism below. Missing metadata fails closed for broad grants
+    to project-backed resources. Explicit resource and project grants do not
+    require that metadata.
+    """
+    if resource_id in visibility.excluded_resource_ids:
+        return False
+    personal_project_allowed = (
+        not visibility.exclude_personal_projects or project_id is None or project_is_personal is False
+    )
+    globally_visible = (
+        visibility.all_resources
+        and personal_project_allowed
+        and (project_id is None or project_id not in visibility.excluded_global_project_ids)
+    )
+    workspace_project_allowed = personal_project_allowed and (
+        project_id is None or project_id not in visibility.excluded_workspace_project_ids
+    )
+    unassigned_project_allowed = project_id is not None and workspace_project_allowed
+    return bool(
+        globally_visible
+        or resource_id in visibility.resource_ids
+        or (workspace_project_allowed and workspace_id is not None and workspace_id in visibility.workspace_ids)
+        or (unassigned_project_allowed and workspace_id is None and visibility.include_unassigned_workspace)
+        or (project_id is not None and project_id in visibility.project_ids)
+    )

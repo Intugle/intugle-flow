@@ -143,6 +143,10 @@ export const lazyIconsMapping = {
     import("@/icons/CometAPI").then((mod) => ({ default: mod.CometAPIIcon })),
   Composio: () =>
     import("@/icons/Composio").then((mod) => ({ default: mod.ComposioIcon })),
+  Confluent: () =>
+    import("@/icons/Confluent").then((mod) => ({
+      default: mod.ConfluentIcon,
+    })),
   Confluence: () =>
     import("@/icons/Confluence").then((mod) => ({
       default: mod.ConfluenceIcon,
@@ -190,6 +194,8 @@ export const lazyIconsMapping = {
     import("@/icons/FacebookMessenger").then((mod) => ({
       default: mod.FBIcon,
     })),
+  Figranium: () =>
+    import("@/icons/Figranium").then((mod) => ({ default: mod.FigraniumIcon })),
   Firecrawl: () =>
     import("@/icons/Firecrawl").then((mod) => ({ default: mod.FirecrawlIcon })),
   Finage: () =>
@@ -298,6 +304,10 @@ export const lazyIconsMapping = {
     import("@/icons/IBM").then((mod) => ({
       default: mod.WatsonxAiIcon,
     })),
+  WatsonxData: () =>
+    import("@/icons/IBM").then((mod) => ({
+      default: mod.WatsonxDataIcon,
+    })),
   WatsonxOrchestrate: () =>
     import("@/icons/IBM").then((mod) => ({
       default: mod.WatsonxOrchestrateIcon,
@@ -342,6 +352,8 @@ export const lazyIconsMapping = {
       default: mod.Mem0IconComposio,
     })),
   Meta: () => import("@/icons/Meta").then((mod) => ({ default: mod.MetaIcon })),
+  Microsoft: () =>
+    import("@/icons/Microsoft").then((mod) => ({ default: mod.MicrosoftIcon })),
   Midjourney: () =>
     import("@/icons/Midjorney").then((mod) => ({
       default: mod.MidjourneyIcon,
@@ -354,6 +366,10 @@ export const lazyIconsMapping = {
     import("@/icons/mistral").then((mod) => ({ default: mod.MistralIcon })),
   MongoDB: () =>
     import("@/icons/MongoDB").then((mod) => ({ default: mod.MongoDBIcon })),
+  Mrscraper: () =>
+    import("@/icons/Mrscraper").then((mod) => ({
+      default: mod.MrscraperIcon,
+    })),
   Needle: () =>
     import("@/icons/Needle").then((mod) => ({ default: mod.NeedleIcon })),
   Neon: () => import("@/icons/Neon").then((mod) => ({ default: mod.NeonIcon })),
@@ -389,6 +405,10 @@ export const lazyIconsMapping = {
     import("@/icons/OpenSearch").then((mod) => ({ default: mod.OpenSearch })),
   Oracle: () =>
     import("@/icons/Oracle").then((mod) => ({ default: mod.OracleIcon })),
+  OrcaRouter: () =>
+    import("@/icons/OrcaRouter").then((mod) => ({
+      default: mod.OrcaRouterIcon,
+    })),
   Perplexity: () =>
     import("@/icons/Perplexity").then((mod) => ({
       default: mod.PerplexityIcon,
@@ -399,6 +419,8 @@ export const lazyIconsMapping = {
     })),
   Pinecone: () =>
     import("@/icons/Pinecone").then((mod) => ({ default: mod.PineconeIcon })),
+  Plivo: () =>
+    import("@/icons/Plivo").then((mod) => ({ default: mod.PlivoIcon })),
   Postgres: () =>
     import("@/icons/Postgres").then((mod) => ({ default: mod.PostgresIcon })),
   Python: () =>
@@ -449,6 +471,10 @@ export const lazyIconsMapping = {
     import("@/icons/Share").then((mod) => ({ default: mod.ShareIcon })),
   Share2: () =>
     import("@/icons/Share2").then((mod) => ({ default: mod.Share2Icon })),
+  SharePoint: () =>
+    import("@/icons/SharePoint").then((mod) => ({
+      default: mod.SharePointIcon,
+    })),
   Slack: () =>
     import("@/icons/Slack/SlackIcon").then((mod) => ({ default: mod.default })),
   SlackComposio: () =>
@@ -465,6 +491,8 @@ export const lazyIconsMapping = {
     import("@/icons/supabase").then((mod) => ({ default: mod.SupabaseIcon })),
   Tavily: () =>
     import("@/icons/Tavily").then((mod) => ({ default: mod.TavilyIcon })),
+  Teams: () =>
+    import("@/icons/Teams").then((mod) => ({ default: mod.TeamsIcon })),
   ThumbDownCustom: () =>
     import("@/icons/thumbs").then((mod) => ({
       default: mod.ThumbDownIconCustom,

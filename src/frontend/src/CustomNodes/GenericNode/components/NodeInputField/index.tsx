@@ -69,7 +69,9 @@ export default function NodeInputField({
     parameterId: name,
   });
   const setFilterEdge = useFlowStore((state) => state.setFilterEdge);
-  const { handleNodeClass } = useHandleNodeClass(data.id);
+  const { handleNodeClass, applyNodeClassFromRefresh } = useHandleNodeClass(
+    data.id,
+  );
 
   const { handleOnNewValue } = useHandleOnNewValue({
     node: data.node!,
@@ -100,7 +102,7 @@ export default function NodeInputField({
   useFetchDataOnMount(
     data.node!,
     data.id,
-    handleNodeClass,
+    applyNodeClassFromRefresh,
     name,
     postTemplateValue,
   );
@@ -112,6 +114,8 @@ export default function NodeInputField({
   }, [optionalHandle]);
 
   const isFlexView = FLEX_VIEW_TYPES.includes(type ?? "");
+
+  const labelId = `node-${data.id}-field-${name}-label`;
 
   const Handle = (
     <HandleRenderComponent
@@ -169,6 +173,8 @@ export default function NodeInputField({
                       nodeId: data.id,
                       isFlexView,
                       required,
+                      labelId,
+                      requiredText: t("field.required"),
                     })}
                   </span>
                 }
@@ -180,6 +186,8 @@ export default function NodeInputField({
                   nodeId: data.id,
                   isFlexView,
                   required,
+                  labelId,
+                  requiredText: t("field.required"),
                 })}
               </span>
             )}
@@ -231,6 +239,7 @@ export default function NodeInputField({
               isToolMode={isToolMode}
               nodeInformationMetadata={nodeInformationMetadata}
               proxy={proxy}
+              ariaLabelledBy={labelId}
             />
           </ActionPickerAddingContext.Provider>
         )}

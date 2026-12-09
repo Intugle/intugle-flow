@@ -6,6 +6,9 @@ import httpx
 import pytest
 import respx
 from httpx import Response
+
+pytest.importorskip("lfx_bundles")
+
 from lfx.base.langwatch.utils import get_cached_evaluators
 from lfx.schema.data import Data
 from lfx.schema.dotdict import dotdict
@@ -37,6 +40,12 @@ class TestLangWatchComponent(ComponentTestBaseWithoutClient):
     def file_names_mapping(self):
         """Return an empty list since this component doesn't have version-specific files."""
         return []
+
+    @pytest.fixture
+    def skipped_outputs(self):
+        return {
+            "evaluation_result": "runs the evaluator on the LangWatch API",
+        }
 
     @pytest.fixture
     def mock_evaluators(self):

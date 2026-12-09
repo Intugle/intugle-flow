@@ -9,14 +9,22 @@ import {
 import { cloneDeep } from "lodash";
 import { v5 as uuidv5 } from "uuid";
 import { create } from "zustand";
-import { checkCodeValidity } from "@/CustomNodes/helpers/check-code-validity";
+import {
+  blockedStopsExecution,
+  checkCodeValidity,
+} from "@/CustomNodes/helpers/check-code-validity";
 import { queryClient } from "@/contexts";
 import {
   runFlowAGUI,
   runFlowHITL,
 } from "@/controllers/API/agui/run-flow-bridge";
+import { getGlobalVariablesQueryKey } from "@/controllers/API/helpers/global-variable-scope";
+import { getSettledSuccessfulQueryData } from "@/controllers/API/helpers/query-cache";
 import { ENABLE_INSPECTION_PANEL } from "@/customization/feature-flags";
 import { track, trackFlowBuild } from "@/customization/utils/analytics";
+import getUnavailableFields from "@/stores/globalVariablesStore/utils/get-unavailable-fields";
+import type { GlobalVariable } from "@/types/global_variables";
+import { clearLoadRefreshes } from "@/utils/load-refreshes";
 import { brokenEdgeMessage } from "@/utils/utils";
 import { BuildStatus, EventDeliveryType } from "../constants/enums";
 import i18n from "../i18n";
@@ -31,6 +39,7 @@ import type {
 } from "../types/flow";
 import type {
   ComponentsToUpdateType,
+  FlowMutationOptions,
   FlowStoreType,
   VertexLayerElementType,
 } from "../types/zustand/flow";
@@ -52,8 +61,8 @@ import { getInputsAndOutputs } from "../utils/storeUtils";
 import useAlertStore from "./alertStore";
 import useAuthStore from "./authStore";
 import { useDarkStore } from "./darkStore";
+import useFlowConflictStore from "./flowConflictStore";
 import useFlowsManagerStore from "./flowsManagerStore";
-import { useGlobalVariablesStore } from "./globalVariablesStore/globalVariables";
 import { useTweaksStore } from "./tweaksStore";
 import { useTypesStore } from "./typesStore";
 import { useUtilityStore } from "./utilityStore";
@@ -133,6 +142,19 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
       get().reactFlowInstance?.fitView({ nodes: [{ id: nodeId }] });
     }
   },
+  fitViewRequest: { id: 0 },
+  // Fitting immediately would measure an incomplete graph, so this only records
+  // the intent — the canvas performs the fit once every node has dimensions and
+  // then runs `onFitted`. See `useFitViewWhenMeasured`.
+  requestFitView: (onFitted) => {
+    const superseded = get().fitViewRequest.onFitted;
+    set((state) => ({
+      fitViewRequest: { id: state.fitViewRequest.id + 1, onFitted },
+    }));
+    // A request replaced before it ran must not strand its caller: the welcome
+    // overlay waits on this callback before it uncovers the canvas.
+    superseded?.();
+  },
   autoSaveFlow: undefined,
   componentsToUpdate: [],
   setComponentsToUpdate: (change) => {
@@ -155,6 +177,7 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
         if (codeValidity && (codeValidity.outdated || codeValidity.blocked))
           outdatedNodes.push({
             id: node.id,
+            type: node.data.type,
             icon: node.data.node?.icon,
             display_name: node.data.node?.display_name,
             outdated: codeValidity.outdated,
@@ -319,7 +342,16 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
   setPending: (isPending) => {
     set({ isPending });
   },
+  userEditedSinceLoad: false,
   resetFlow: (flow) => {
+    // Abandonment silences the stale token of a flow being walked away from. It
+    // must not outlive that: reopening loads a current baseline, and leaving the
+    // mark in place left the flow permanently unsaveable for the rest of the
+    // session — edits made on returning to it were dropped, not just undetected.
+    if (flow?.id) {
+      useFlowConflictStore.getState().resumeFlow(flow.id);
+      clearLoadRefreshes(flow.id);
+    }
     const nodes = flow?.data?.nodes ?? [];
     const edges = flow?.data?.edges ?? [];
     const { edges: newEdges, brokenEdges } = cleanEdges(nodes, edges);
@@ -333,6 +365,9 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
     const { inputs, outputs } = getInputsAndOutputs(nodes);
     get().updateComponentsToUpdate(nodes);
     set({
+      // A freshly loaded flow carries no edits of the user's, whatever hydration
+      // does to the nodes on the way in.
+      userEditedSinceLoad: false,
       dismissedNodes: JSON.parse(
         localStorage.getItem(`dismiss_${flow?.id}`) ?? "[]",
       ) as string[],
@@ -409,7 +444,7 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
       edges: applyEdgeChanges(changes, get().edges),
     });
   },
-  setNodes: (change) => {
+  setNodes: (change, options) => {
     const newChange =
       typeof change === "function" ? change(get().nodes) : change;
     const { edges: newEdges } = cleanEdges(newChange, get().edges);
@@ -424,11 +459,11 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
       hasIO: inputs.length > 0 || outputs.length > 0,
     });
     get().updateCurrentFlow({ nodes: newChange, edges: newEdges });
-    if (get().autoSaveFlow) {
+    if (options?.autoSave !== false && get().autoSaveFlow) {
       get().autoSaveFlow!();
     }
   },
-  setEdges: (change) => {
+  setEdges: (change, options) => {
     const newChange =
       typeof change === "function" ? change(get().edges) : change;
     set({
@@ -436,7 +471,26 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
       flowState: undefined,
     });
     get().updateCurrentFlow({ edges: newChange });
-    if (get().autoSaveFlow) {
+    if (options?.autoSave !== false && get().autoSaveFlow) {
+      get().autoSaveFlow!();
+    }
+  },
+  setNodesAndEdges: (nodes, edges, options) => {
+    // Atomic single-render replace mirroring resetFlow (the F5 load path); a
+    // split setNodes+setEdges draws loop/dynamic-handle edges only after refresh.
+    const { edges: newEdges } = cleanEdges(nodes, edges);
+    const { inputs, outputs } = getInputsAndOutputs(nodes);
+    get().updateComponentsToUpdate(nodes);
+    set({
+      nodes,
+      edges: newEdges,
+      flowState: undefined,
+      inputs,
+      outputs,
+      hasIO: inputs.length > 0 || outputs.length > 0,
+    });
+    get().updateCurrentFlow({ nodes, edges: newEdges });
+    if (options?.autoSave !== false && get().autoSaveFlow) {
       get().autoSaveFlow!();
     }
   },
@@ -445,6 +499,7 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
     change: AllNodeType | ((oldState: AllNodeType) => AllNodeType),
     isUserChange: boolean = true,
     callback?: () => void,
+    options?: FlowMutationOptions,
   ) => {
     if (!get().nodes.find((node) => node.id === id)) {
       throw new Error("Node not found");
@@ -490,7 +545,7 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
       };
     });
     get().updateCurrentFlow({ nodes: newNodes, edges: newEdges });
-    if (get().autoSaveFlow) {
+    if (options?.autoSave !== false && get().autoSaveFlow) {
       get().autoSaveFlow!();
     }
   },
@@ -613,6 +668,20 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
     internalPostionDictionary[insidePosition.x] = insidePosition.y;
     get().setPositionDictionary(internalPostionDictionary);
 
+    const currentFlowId = useFlowsManagerStore.getState().currentFlowId;
+    const scopedGlobalVariables = currentFlowId
+      ? getSettledSuccessfulQueryData<GlobalVariable[]>(
+          queryClient,
+          getGlobalVariablesQueryKey({ flowId: currentFlowId }),
+        )
+      : undefined;
+    const scopedUnavailableFields = scopedGlobalVariables
+      ? getUnavailableFields(scopedGlobalVariables)
+      : undefined;
+    const scopedGlobalVariableEntries = scopedGlobalVariables?.map(
+      (variable) => variable.name,
+    );
+
     selection.nodes.forEach((node: AllNodeType) => {
       // Generate a unique node ID
       const newId = getNodeId(node.data.type);
@@ -638,8 +707,8 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
       updateGroupRecursion(
         newNode,
         selection.edges,
-        useGlobalVariablesStore.getState().unavailableFields,
-        useGlobalVariablesStore.getState().globalVariablesEntries,
+        scopedUnavailableFields,
+        scopedGlobalVariableEntries,
       );
 
       // Add the new node to the list of nodes in state
@@ -796,6 +865,58 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
     stream?: boolean;
     eventDelivery?: EventDeliveryType;
   }) => {
+    // Running a flow whose save was refused executes a graph the server has already
+    // moved past, and writes build results back into it — manufacturing new changes
+    // on top of a conflict nobody has resolved yet. The exit has to come first.
+    // None of this belongs on the shared playground: a visitor there is running
+    // somebody else's published flow, has nothing to save and no dialog to be
+    // sent to, so a staleness check could only refuse a run for no reason.
+    // The dialog is never opened for the person: it is a decision they take, not
+    // one taken for them, and a modal appearing unbidden over the canvas reads as
+    // the application seizing control. The banner already stands while a conflict
+    // is unresolved, and it is the thing that opens the dialog when clicked.
+    const isEditor = !get().playgroundPage;
+    const conflictState = useFlowConflictStore.getState();
+    const conflictedFlowId = useFlowsManagerStore.getState().currentFlowId;
+    if (isEditor && conflictState.conflict?.flowId === conflictedFlowId) {
+      useAlertStore.getState().setNoticeData({
+        title: i18n.t("multiEdit.notice.runBlocked"),
+      });
+      return;
+    }
+
+    // A save is not the only way to learn the flow moved on, and running a stale
+    // one is worse than failing to save it: the result looks current and is not.
+    if (isEditor && conflictedFlowId) {
+      // Imported lazily: that module reaches back into this store, and a static import made a cycle.
+      const { checkFlowVersion } = await import(
+        "@/hooks/flows/use-check-flow-version"
+      );
+      const check = await checkFlowVersion(
+        conflictedFlowId,
+        useAuthStore.getState().userData?.id ?? null,
+      );
+      if (check.outcome === "conflict") {
+        // Same rule as above: the run stops, the banner speaks, the dialog waits
+        // to be asked for.
+        useAlertStore.getState().setNoticeData({
+          title: i18n.t("multiEdit.notice.runBlocked"),
+        });
+        return;
+      }
+      if (check.outcome === "adopted") {
+        // Stop here rather than build on the graph we just swapped in. Running
+        // would execute something the person has not seen, and starting a build
+        // while the canvas is being replaced races the two against each other.
+        useAlertStore.getState().setNoticeData({
+          title: check.author
+            ? i18n.t("multiEdit.notice.runAdopted", { name: check.author })
+            : i18n.t("multiEdit.notice.runAdoptedUnknown"),
+        });
+        return;
+      }
+    }
+
     set({
       pastBuildFlowParams: {
         startNodeId,
@@ -869,49 +990,86 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
     // then immediately clicked "Run") before checking outdated state.
     await waitForNodeUpdates();
 
-    // Block build when custom components are disabled and outdated components exist;
-    // recalculate from current nodes (setNode does not run updateComponentsToUpdate).
+    // Recalculate from current nodes (setNode does not run updateComponentsToUpdate).
+    // Unknown code-bearing types always block in restricted mode; known drift only blocks when
+    // the server-side trusted-code substitution policy is disabled.
     get().updateComponentsToUpdate(get().nodes);
-    const allowCustomComponents =
-      useUtilityStore.getState().allowCustomComponents;
-    if (!allowCustomComponents && get().componentsToUpdate.length > 0) {
-      const blockedComponents = get().componentsToUpdate.filter(
-        (component) => component.blocked,
+    const {
+      allowCustomComponents,
+      substituteOutdatedComponentCode,
+      blockedComponentTypes,
+    } = useUtilityStore.getState();
+    // A missing template is the normal state of a user-authored custom
+    // component when those are allowed, so it only stops a run under
+    // restricted mode or when the policy names this component.
+    const stopsExecution = (component: { type?: string }) =>
+      blockedStopsExecution(
+        allowCustomComponents,
+        blockedComponentTypes,
+        component.type,
       );
-      const outdatedComponents = get().componentsToUpdate.filter(
-        (component) => component.outdated,
+    // A partial build only executes its own subgraph, so only that subgraph can
+    // block it. componentsToUpdate stays whole-flow for the update banner.
+    const validatedNodeIds = new Set(nodesToValidate.map((node) => node.id));
+    const componentsToPreflight = get().componentsToUpdate.filter((component) =>
+      validatedNodeIds.has(component.id),
+    );
+    // A cold shareable Playground intentionally has no component-template registry, so it cannot
+    // distinguish a known server component from an unknown custom type. Its public endpoint owns
+    // that decision and sanitizes the stored graph before execution. Keep this client preflight
+    // for editor runs, where the template registry is loaded and its classification is reliable.
+    if (!get().playgroundPage && componentsToPreflight.length > 0) {
+      // A missing template blocks the run either way. Outdated components are
+      // only enforced in restricted mode, as before.
+      const blockedComponents = componentsToPreflight.filter(
+        (component) => component.blocked && stopsExecution(component),
       );
-      const errorList: string[] = [];
+      const outdatedComponents =
+        substituteOutdatedComponentCode || allowCustomComponents
+          ? []
+          : componentsToPreflight.filter((component) => component.outdated);
+      const mustBlockBuild =
+        blockedComponents.length > 0 || outdatedComponents.length > 0;
+      if (mustBlockBuild) {
+        const errorList: string[] = [];
 
-      if (blockedComponents.length > 0) {
-        errorList.push(
-          `The following custom components cannot run while custom components are disabled: ${blockedComponents
+        if (blockedComponents.length > 0) {
+          const names = blockedComponents
             .map((component) => component.display_name ?? component.id)
-            .join(", ")}`,
-        );
-      }
+            .join(", ");
+          errorList.push(
+            allowCustomComponents
+              ? `The following components are no longer available in the approved catalog: ${names}`
+              : `The following custom components cannot run while custom components are disabled: ${names}`,
+          );
+        }
 
-      if (outdatedComponents.length > 0) {
-        errorList.push(
-          `The following components are outdated and must be updated: ${outdatedComponents
-            .map((component) => component.display_name ?? component.id)
-            .join(", ")}`,
-        );
-      }
+        if (outdatedComponents.length > 0) {
+          errorList.push(
+            `The following components are outdated and must be updated: ${outdatedComponents
+              .map((component) => component.display_name ?? component.id)
+              .join(", ")}`,
+          );
+        }
 
-      setErrorData({
-        title:
+        const blockedTitle = allowCustomComponents
+          ? "Components disabled by an administrator must be removed before building"
+          : "Custom components are blocked while custom components are disabled";
+
+        setErrorData({
+          title:
+            blockedComponents.length > 0
+              ? blockedTitle
+              : "Outdated components must be updated before building",
+          list: errorList,
+        });
+        get().setIsBuilding(false);
+        throw new Error(
           blockedComponents.length > 0
-            ? "Custom components are blocked while custom components are disabled"
-            : "Outdated components must be updated before building",
-        list: errorList,
-      });
-      get().setIsBuilding(false);
-      throw new Error(
-        blockedComponents.length > 0
-          ? "Custom components are blocked while custom components are disabled"
-          : "Outdated components must be updated",
-      );
+            ? blockedTitle
+            : "Outdated components must be updated",
+        );
+      }
     }
 
     // One AbortController per build so stopBuilding cancels only the in-flight run;
@@ -923,13 +1081,17 @@ const useFlowStore = create<FlowStoreType>((set, get) => ({
     let buildingFlowId = currentFlow!.id;
     if (get().playgroundPage) {
       const authState = useAuthStore.getState();
+      const authenticatedVisitorId =
+        authState.isAuthenticated && authState.autoLogin === false
+          ? authState.userData?.id
+          : undefined;
       const visitorId =
-        authState.isAuthenticated &&
-        authState.autoLogin === false &&
-        authState.userData?.id
-          ? authState.userData.id
-          : useUtilityStore.getState().clientId;
-      buildingFlowId = uuidv5(`${visitorId}_${currentFlow!.id}`, uuidv5.DNS);
+        authenticatedVisitorId ?? useUtilityStore.getState().clientId;
+      const principalType = authenticatedVisitorId ? "user" : "client";
+      buildingFlowId = uuidv5(
+        `${principalType}:${visitorId}_${currentFlow!.id}`,
+        uuidv5.DNS,
+      );
     }
     get().setBuildingSession(buildingFlowId, session ?? null);
 

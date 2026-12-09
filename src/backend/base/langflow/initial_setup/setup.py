@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import io
 import json
@@ -26,15 +27,18 @@ from lfx.base.constants import (
     SKIPPED_COMPONENTS,
     SKIPPED_FIELD_ATTRIBUTES,
 )
+from lfx.extension.bundle_registry import get_default_registry
 from lfx.log.logger import logger
 from lfx.template.field.prompt import DEFAULT_PROMPT_INTUT_TYPES
 from lfx.utils.component_aliases import flatten_components_with_aliases
+from lfx.utils.flow_code import normalize_code_for_import
 from lfx.utils.util import escape_json_dump
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from langflow.api.utils.migration_pause import writing
 from langflow.initial_setup.constants import (
     ASSISTANT_FOLDER_DESCRIPTION,
     ASSISTANT_FOLDER_NAME,
@@ -112,6 +116,12 @@ def update_projects_components_with_latest_component_versions(project_data, all_
             # skip components that are having dynamic values that need to be persisted for templates
 
             if node_type in SKIPPED_COMPONENTS:
+                # Dynamic component values stay untouched, but metadata describes
+                # the source code we just refreshed above. Keep its code hash and
+                # module in sync so saved starter flows pass upgrade validation.
+                latest_metadata = latest_node.get("metadata")
+                if latest_metadata is not None:
+                    node_data["metadata"] = deepcopy(_merge_node_metadata(node_data.get("metadata"), latest_metadata))
                 continue
 
             is_tool_or_agent = node_data.get("tool_mode", False) or node_data.get("key") in {
@@ -592,23 +602,33 @@ def log_node_changes(node_changes_log) -> None:
 
 
 async def load_starter_projects(retries=3, delay=1) -> list[tuple[anyio.Path, dict]]:
+    """Load core starters plus starters owned by discovered manifest-less bundles."""
     starter_projects = []
-    folder = anyio.Path(__file__).parent / "starter_projects"
+    core_folder = anyio.Path(__file__).parent / "starter_projects"
+    bundle_folders = sorted(
+        {
+            anyio.Path(record.source_path) / "starter_projects"
+            for record in get_default_registry().snapshot().values()
+            if record.manifestless and record.source_path is not None
+        },
+        key=str,
+    )
     await logger.adebug("Loading starter projects")
-    async for file in folder.glob("*.json"):
-        attempt = 0
-        while attempt < retries:
-            content = await file.read_text(encoding="utf-8")
-            try:
-                project = orjson.loads(content)
-                starter_projects.append((file, project))
-                break  # Break if load is successful
-            except orjson.JSONDecodeError as e:
-                attempt += 1
-                if attempt >= retries:
-                    msg = f"Error loading starter project {file}: {e}"
-                    raise ValueError(msg) from e
-                await asyncio.sleep(delay)  # Wait before retrying
+    for folder in [core_folder, *bundle_folders]:
+        async for file in folder.glob("*.json"):
+            attempt = 0
+            while attempt < retries:
+                content = await file.read_text(encoding="utf-8")
+                try:
+                    project = orjson.loads(content)
+                    starter_projects.append((file, project))
+                    break  # Break if load is successful
+                except orjson.JSONDecodeError as e:
+                    attempt += 1
+                    if attempt >= retries:
+                        msg = f"Error loading starter project {file}: {e}"
+                        raise ValueError(msg) from e
+                    await asyncio.sleep(delay)  # Wait before retrying
     await logger.adebug(f"Loaded {len(starter_projects)} starter projects")
     return starter_projects
 
@@ -828,7 +848,7 @@ async def delete_starter_projects(session, folder_id) -> None:
 
 
 async def folder_exists(session, folder_name):
-    stmt = select(Folder).where(Folder.name == folder_name)
+    stmt = select(Folder).where(Folder.name == folder_name, Folder.user_id.is_(None))
     folder = (await session.exec(stmt)).first()
     return folder is not None
 
@@ -841,7 +861,7 @@ async def get_or_create_starter_folder(session):
         await session.flush()
         await session.refresh(db_folder)
         return db_folder
-    stmt = select(Folder).where(Folder.name == STARTER_FOLDER_NAME)
+    stmt = select(Folder).where(Folder.name == STARTER_FOLDER_NAME, Folder.user_id.is_(None))
     return (await session.exec(stmt)).first()
 
 
@@ -1234,7 +1254,7 @@ def _merge_variable_bindings(existing_data, incoming_data):
 
 
 async def upsert_flow_from_file(file_content: AnyStr, filename: str, session: AsyncSession, user_id: UUID) -> None:
-    flow = orjson.loads(file_content)
+    flow = normalize_code_for_import(orjson.loads(file_content))
     flow_endpoint_name = flow.get("endpoint_name")
     if _is_valid_uuid(filename):
         flow["id"] = filename
@@ -1526,6 +1546,10 @@ async def get_or_create_default_folder(session: AsyncSession, user_id: UUID) -> 
     result = await session.exec(stmt)
     folder = result.first()
     if folder:
+        if not folder.is_personal:
+            folder.is_personal = True
+            session.add(folder)
+            await session.flush()
         return FolderRead.model_validate(folder, from_attributes=True)
 
     # Check if a legacy folder exists and migrate it if the name is different from default
@@ -1545,6 +1569,7 @@ async def get_or_create_default_folder(session: AsyncSession, user_id: UUID) -> 
                 )
                 legacy_folder.name = DEFAULT_FOLDER_NAME
                 legacy_folder.description = DEFAULT_FOLDER_DESCRIPTION
+                legacy_folder.is_personal = True
                 session.add(legacy_folder)
                 try:
                     await session.flush()
@@ -1568,7 +1593,12 @@ async def get_or_create_default_folder(session: AsyncSession, user_id: UUID) -> 
     # No existing folder found for this user — this is the first-time setup path.
     # Create the default folder.
     try:
-        folder_obj = Folder(user_id=user_id, name=DEFAULT_FOLDER_NAME, description=DEFAULT_FOLDER_DESCRIPTION)
+        folder_obj = Folder(
+            user_id=user_id,
+            name=DEFAULT_FOLDER_NAME,
+            description=DEFAULT_FOLDER_DESCRIPTION,
+            is_personal=True,
+        )
         session.add(folder_obj)
         await session.flush()
         await session.refresh(folder_obj)
@@ -1590,7 +1620,15 @@ async def sync_flows_from_fs():
     storage_service = get_storage_service()
     try:
         while True:
+            # A paused instance takes no change from disk. A file that changed is read once the pause ends.
+            # A pass holds a place among the changes a pause waits for, so one that began just before
+            # a pause is waited for and does not write after it.
+            place = contextlib.ExitStack()
             try:
+                if not place.enter_context(writing(name="flow_sync")):
+                    place.close()
+                    await asyncio.sleep(fs_flows_polling_interval)
+                    continue
                 async with session_scope() as session:
                     stmt = select(Flow).where(col(Flow.fs_path).is_not(None))
                     flows = (await session.exec(stmt)).all()
@@ -1610,11 +1648,23 @@ async def sync_flows_from_fs():
                                 if new_mtime > mtime:
                                     update_data = orjson.loads(await path.read_text(encoding="utf-8"))
                                     try:
+                                        flow_changed = False
                                         for field_name in ("name", "description", "data", "locked"):
-                                            if new_value := update_data.get(field_name):
+                                            if (new_value := update_data.get(field_name)) and getattr(
+                                                flow, field_name
+                                            ) != new_value:
                                                 setattr(flow, field_name, new_value)
+                                                flow_changed = True
                                         if folder_id := update_data.get("folder_id"):
-                                            flow.folder_id = UUID(folder_id)
+                                            new_folder_id = UUID(folder_id)
+                                            if flow.folder_id != new_folder_id:
+                                                flow.folder_id = new_folder_id
+                                                flow_changed = True
+                                        if flow_changed:
+                                            # The warm registry reconciles executable data by
+                                            # updated_at, so filesystem writers must advance it in
+                                            # the same transaction as the Flow fields they replace.
+                                            flow.updated_at = datetime.now(timezone.utc)
                                         await session.flush()
                                         await session.refresh(flow)
                                     except Exception:  # noqa: BLE001
@@ -1635,6 +1685,8 @@ async def sync_flows_from_fs():
             except Exception:  # noqa: BLE001
                 await logger.aexception("Error while syncing flows from database")
                 break
+            finally:
+                place.close()
 
             await asyncio.sleep(fs_flows_polling_interval)
     except asyncio.CancelledError:

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 const REDIRECT_SESSION_KEY = "langflow_login_redirect";
 
@@ -46,6 +46,7 @@ export function isSafeRedirectUrl(url: string | null | undefined): boolean {
 export function useSanitizeRedirectUrl() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
 
   useEffect(() => {
     if (searchParams.has("redirect")) {
@@ -55,7 +56,7 @@ export function useSanitizeRedirectUrl() {
       } else {
         sessionStorage.removeItem(REDIRECT_SESSION_KEY);
       }
-      navigate(window.location.pathname, { replace: true });
+      navigate(pathname, { replace: true });
     }
   }, []);
 }

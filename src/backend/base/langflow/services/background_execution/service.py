@@ -19,9 +19,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
+import random
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -35,6 +39,7 @@ from langflow.services.base import Service
 from langflow.services.database.models.jobs.model import JobStatus, JobType, SignalType
 from langflow.services.deps import get_job_service
 from langflow.services.jobs.exceptions import DuplicateJobError
+from langflow.services.telemetry.context import get_current_telemetry_user_id
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -56,10 +61,46 @@ if TYPE_CHECKING:
     # runtime alias here crashes service initialization on those interpreters.
     FrameSourceFactory = Callable[..., Any]
 
+# Retention starts after a short jittered delay, then runs hourly in chunks:
+# 5k jobs a batch, up to 50 batches a tick, clearing up to 250k terminal jobs
+# without keeping the entire backlog in one transaction.
+_RETENTION_INITIAL_DELAY_S = 300.0
+_RETENTION_INTERVAL_S = 3600.0
+_RETENTION_BATCH_SIZE = 5000
+_RETENTION_MAX_BATCHES_PER_TICK = 50
+
 # Durable statuses that mean the run is over. ``events()`` keys off these (not the
 # process-local live bus) so a reattach to a finished job replays and returns
 # instead of tailing a bus that will never produce another frame.
 _TERMINAL_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.TIMED_OUT})
+_REQUEST_OVERRIDES_FORMAT_KEY = "request_overrides_format"
+_REQUEST_OVERRIDES_KEY = "request_overrides"
+_REQUEST_OVERRIDES_FORMAT = "fernet-json-v1"
+_REQUEST_OVERRIDES_VERSION = 1
+_REQUEST_OVERRIDE_FIELDS = frozenset({"globals", "tweaks"})
+_REQUEST_OVERRIDES_CONTAINER_FIELD = "overrides"
+_REQUEST_OVERRIDES_ERROR = {"type": "request_overrides_unavailable"}
+_MAX_OVERRIDE_JSON_DEPTH = 64
+_MAX_OVERRIDE_INTEGER_BITS = 14_000
+
+
+class RequestOverridesUnavailableError(RuntimeError):
+    """Retryable signal for request overrides blocked by unavailable cryptographic state."""
+
+    def __init__(self) -> None:
+        super().__init__("Background request overrides are unavailable.")
+
+
+class RequestOverridesCorruptedError(RequestOverridesUnavailableError):
+    """Fail-closed signal for an authenticated or structurally malformed persisted envelope."""
+
+
+class InvalidRequestOverridesError(ValueError):
+    """Caller-supplied request overrides do not match the supported JSON grammar."""
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        super().__init__(f"Invalid request override field: {field}")
 
 
 class BackgroundExecutionService(Service):
@@ -89,12 +130,24 @@ class BackgroundExecutionService(Service):
         self._owner = f"api:{os.getpid()}:{uuid4().hex[:8]}"
         self._frame_source_factory = frame_source_factory
         self._deadline_task: asyncio.Task | None = None
+        self._orphan_task: asyncio.Task | None = None
+        self._retention_task: asyncio.Task | None = None
+        self._lease_expiry_task: asyncio.Task | None = None
         self.set_ready()
 
     @property
     def _scaled(self) -> bool:
         """True when a redis-backed scaled backend is wired behind this facade."""
         return self._backend is not None
+
+    @property
+    def is_scaled(self) -> bool:
+        """Whether jobs run on a scaled backend rather than this process's executor.
+
+        Reflects the backend actually wired, not ``background_backend_is_scaled``:
+        a scaled request whose modules are unavailable degrades to in-process.
+        """
+        return self._scaled
 
     def _build_scaled_backend(self) -> Any:
         """Build the redis-backed scaled backend from settings.
@@ -121,16 +174,25 @@ class BackgroundExecutionService(Service):
         return select_background_backend(self._settings, client=client, job_service=get_job_service())
 
     async def start(self) -> None:
-        # Scaled mode: nothing to start in the API process - the worker owns execution.
+        # Scaled mode: the external worker owns execution and its watchdogs.
         if self._scaled:
             return
         await self._executor.start()
         self._start_deadline_watchdog()
+        self._start_orphan_watchdog()
+        self._start_retention_sweep()
 
     async def stop(self) -> None:
-        if self._deadline_task is not None:
-            self._deadline_task.cancel()
-            self._deadline_task = None
+        tasks = (self._deadline_task, self._orphan_task, self._retention_task, self._lease_expiry_task)
+        watchdogs = [task for task in tasks if task is not None]
+        for task in watchdogs:
+            task.cancel()
+        self._deadline_task = None
+        self._orphan_task = None
+        self._retention_task = None
+        self._lease_expiry_task = None
+        if watchdogs:
+            await asyncio.gather(*watchdogs, return_exceptions=True)
         await self._executor.stop()
 
     def _start_deadline_watchdog(self) -> None:
@@ -152,6 +214,111 @@ class BackgroundExecutionService(Service):
 
         self._deadline_task = asyncio.create_task(_loop())
 
+    def _start_orphan_watchdog(self) -> None:
+        """Periodically reconcile dead owners when Redis mode fell back in-process.
+
+        The release branch intentionally omits the scaled worker modules. Redis
+        queue configuration therefore falls back to the in-process executor, but
+        still sets ``_is_redis``. The startup path historically returned early in
+        that state, leaving a dead replica's IN_PROGRESS rows stranded forever.
+        Keep the fallback fleet self-healing without competing with a real scaled
+        backend, whose worker owns its own retry-aware watchdog.
+        """
+        if not self._is_redis or self._scaled or self._orphan_task is not None:
+            return
+        interval = self._settings.background_watchdog_interval_s
+        lease_ttl = self._settings.background_lease_ttl_s
+
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    await get_job_service().sweep_orphans(lease_ttl_s=lease_ttl)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 -- a later watchdog tick must still run
+                    await logger.aexception("Periodic background orphan sweep failed")
+
+        self._orphan_task = asyncio.create_task(_loop())
+
+    def _start_lease_expiry_sweep(self, lease_ttl_s: float) -> None:
+        """Sweep once more after the lease TTL, for runs whose worker died just before this boot.
+
+        That worker's last heartbeat can still be fresh when the startup sweep
+        runs, and the startup sweep must spare any fresh run because it may
+        belong to a live sibling. The default mode has no periodic sweep, so
+        without this pass the run would stay IN_PROGRESS until the next restart.
+
+        Only heartbeated rows are considered. A sibling still on an older version
+        may be serving runs that never heartbeat, and the startup sweep already
+        failed any such row that was left over from before boot.
+        """
+        if self._lease_expiry_task is not None:
+            return
+
+        async def _sweep_after_lease() -> None:
+            await asyncio.sleep(lease_ttl_s)
+            try:
+                await get_job_service().sweep_orphans(lease_ttl_s=lease_ttl_s, require_heartbeat=True)
+            except Exception:  # noqa: BLE001 -- a failed pass must not surface as an unretrieved task error
+                await logger.aexception("Orphan sweep after the startup lease expired failed")
+
+        self._lease_expiry_task = asyncio.create_task(_sweep_after_lease())
+
+    def _start_retention_sweep(self) -> None:
+        """Purge terminal jobs past the retention window, hourly, until caught up.
+
+        Periodic rather than startup-only on purpose: a fleet that never
+        restarts would otherwise never purge, which is the same "requires a
+        restart to reconcile" failure the lease watchdog exists to avoid. Each
+        tick deletes in chunks and keeps going while a chunk comes back full,
+        so an install that enables retention against a large backlog catches up
+        over a few ticks instead of issuing one enormous DELETE.
+
+        The first tick runs after about five minutes, with jitter, so replicas
+        that restart more often than once an hour can still make progress.
+
+        Skipped entirely when ``background_retention_days`` is 0 (the default),
+        so deployments that have not opted in spawn no extra task.
+        """
+        retention_days = self._settings.background_retention_days
+        if not retention_days or self._retention_task is not None:
+            return
+
+        async def _loop() -> None:
+            job_service = get_job_service()
+            delay = _RETENTION_INITIAL_DELAY_S
+            while True:
+                # Jitter so replicas running this loop do not all purge at once.
+                await asyncio.sleep(delay * random.uniform(0.75, 1.25))  # noqa: S311
+                delay = _RETENTION_INTERVAL_S
+                started = monotonic()
+                total_deleted = 0
+                batches = 0
+                for _ in range(_RETENTION_MAX_BATCHES_PER_TICK):
+                    try:
+                        deleted = await job_service.purge_terminal_jobs(
+                            older_than_days=retention_days, limit=_RETENTION_BATCH_SIZE
+                        )
+                    except Exception:  # noqa: BLE001
+                        # Log and stop this tick: a purge that cannot run must be
+                        # visible, not silently skipped until the table is huge.
+                        await logger.aexception("Background job retention sweep failed")
+                        break
+                    total_deleted += deleted
+                    batches += 1
+                    if deleted < _RETENTION_BATCH_SIZE:
+                        break
+                if total_deleted:
+                    await logger.ainfo(
+                        "Background job retention sweep completed",
+                        deleted_jobs=total_deleted,
+                        batches=batches,
+                        elapsed_s=round(monotonic() - started, 3),
+                    )
+
+        self._retention_task = asyncio.create_task(_loop())
+
     async def teardown(self) -> None:
         await self.stop()
         # Scaled mode: close the redis client this facade built so the API replica
@@ -162,30 +329,55 @@ class BackgroundExecutionService(Service):
 
     # ------------------------------------------------------------------ submit
 
-    async def supersede_suspended_runs(self, *, flow_id: UUID, user_id: UUID) -> list[UUID]:
+    @staticmethod
+    def _effective_session(job: Job) -> str:
+        """The session/thread a job ran under, normalized the way the runner normalizes it.
+
+        ``submit`` persists the submit request under ``job_metadata['request']`` and the
+        runner threads ``request['session_id'] or str(flow_id)`` into the stream adapter
+        (``_build_adapter``), so the same fallback keys the supersede scope. Legacy rows
+        written before the request was persisted keep a flat ``job_metadata['session_id']``
+        — read it the way ``_reconstruct_request`` does rather than mis-scoping them.
+        """
+        meta = job.job_metadata or {}
+        persisted = meta.get("request")
+        source = persisted if isinstance(persisted, dict) and persisted else meta
+        return source.get("session_id") or str(job.flow_id)
+
+    async def supersede_suspended_runs(
+        self, *, flow_id: UUID, user_id: UUID, session_id: str | None = None
+    ) -> list[UUID]:
         """Cancel this user's SUSPENDED runs of the flow so a rerun replaces the stale pause.
 
-        A suspended run holds a pause nobody will answer once its owner reruns the flow;
-        left alive it piles up in every pending surface (badge, cards, trace bar). Scope is
-        flow + user: another user's pause on the same flow is never touched, and running
-        jobs are untouched so parallel runs stay supported.
+        A suspended run holds a pause nobody will answer once its owner reruns that
+        conversation; left alive it piles up in every pending surface (badge, cards, trace
+        bar). Scope is flow + user + effective session (``session_id``, falling back to the
+        flow id — the runner's own normalization): a rerun replaces the stale pause of the
+        SAME session/thread, while SUSPENDED runs of OTHER sessions stay untouched so one
+        flow can serve many independent callers (#14599). Another user's pause on the same
+        flow is never touched, and running jobs are untouched so parallel runs stay
+        supported.
         """
         from sqlmodel import select
 
         from langflow.services.database.models.jobs.model import Job
         from langflow.services.deps import session_scope
 
+        effective_session = session_id or str(flow_id)
         job_service = get_job_service()
         async with session_scope() as session:
             result = await session.exec(
-                select(Job.job_id).where(
+                select(Job).where(
                     Job.flow_id == flow_id,
                     Job.user_id == user_id,
                     Job.status == JobStatus.SUSPENDED,
                     Job.type == JobType.WORKFLOW,
                 )
             )
-            stale_job_ids = list(result.all())
+            # The session lives in job_metadata, so narrow to matching rows INSIDE the
+            # scope: reading a JSON column off a row already detached from its session
+            # would depend on the engine's expire_on_commit setting.
+            stale_job_ids = [job.job_id for job in result.all() if self._effective_session(job) == effective_session]
         cancelled: list[UUID] = []
         for stale_job_id in stale_job_ids:
             if self._scaled:
@@ -195,19 +387,36 @@ class BackgroundExecutionService(Service):
                 cancelled.append(stale_job_id)
         return cancelled
 
-    async def submit(self, *, flow_id: UUID, request: dict[str, Any], user: UserRead) -> UUID:
+    async def submit(
+        self, *, flow_id: UUID, request: dict[str, Any], user: UserRead, job_id: UUID | None = None
+    ) -> UUID:
         # Lazy-start the executor so the facade works whether or not the app
         # lifespan called start() first. start() is idempotent.
         await self.start()
         job_service = get_job_service()
-        job_id = uuid4()
+        job_id = job_id or uuid4()
         dedupe_key = request.get("idempotency_key")
+        # Construct and encrypt the durable payload BEFORE creating the row. The
+        # QUEUED insert then commits the marker, plaintext-safe request, and
+        # authenticated override envelope together; no worker can claim a row in
+        # the old create-then-patch gap.
+        initial_metadata = self._persisted_request_metadata(job_id=job_id, flow_id=flow_id, request=request)
+        # Persist only the opaque attribution ID so execution and resume on a
+        # worker do not depend on the submitting request's context or credentials.
+        telemetry_user_id = get_current_telemetry_user_id()
+        if telemetry_user_id is not None:
+            initial_metadata["telemetry_user_id"] = telemetry_user_id
         try:
             await job_service.create_job(
                 job_id=job_id,
                 flow_id=flow_id,
                 user_id=user.id,
                 dedupe_key=dedupe_key,
+                # Serving end user (if any) rides the persisted request; record it so
+                # status/stop/resume isolate on it. user_id stays the SID so the worker's
+                # _user_stub(job.user_id) still fetches the SID-owned flow on re-enqueue.
+                end_user_id=request.get("end_user_id"),
+                initial_metadata=initial_metadata,
             )
         except DuplicateJobError:
             # Idempotent retry: a non-terminal job already exists for this key,
@@ -218,23 +427,9 @@ class BackgroundExecutionService(Service):
             if existing is not None:
                 return existing
             raise
-        # Persist the submit request on the job row so a QUEUED job that survives
-        # a restart is re-enqueued with its ORIGINAL inputs (input_value, tweaks,
-        # etc.), not a reconstructed default. The worker / startup sweep read it
-        # back via ``_reconstruct_request``.
-        #
-        # Request-level ``globals`` are REDACTED from the persisted copy: they can
-        # carry inline secrets (API keys), and storing them plaintext in the
-        # durable ``job`` table (JSONB on Postgres) widens the blast radius of any
-        # DB read (backup, ops access, a SQL-injection elsewhere) beyond the
-        # live-only handling globals get on the sync path. Tradeoff: a background
-        # re-enqueue after a restart drops inline globals — reference STORED global
-        # variables by name for background runs rather than passing secrets inline.
-        # The live in-memory run below still uses the full ``request``.
-        await job_service.update_job_metadata(job_id, {"request": self._redact_request(request)})
         # After create_job so an idempotent retry returns the existing job instead of
         # cancelling it; the new job is QUEUED, so the suspended-only query skips it.
-        await self.supersede_suspended_runs(flow_id=flow_id, user_id=user.id)
+        await self.supersede_suspended_runs(flow_id=flow_id, user_id=user.id, session_id=request.get("session_id"))
         if self._scaled:
             # Scaled mode: hand the QUEUED job id to a worker via the redis claim
             # queue; the worker hydrates the request from the job row.
@@ -245,18 +440,237 @@ class BackgroundExecutionService(Service):
 
     @staticmethod
     def _redact_request(request: dict[str, Any]) -> dict[str, Any]:
-        """Return a copy of ``request`` with secret-bearing ``globals`` removed.
+        """Return a copy of ``request`` with secret-bearing overrides removed.
 
         Returns a shallow copy so the caller's dict (used for the live run) is not
-        mutated. Only ``globals`` is dropped; everything else round-trips for a
-        faithful replay. See ``submit`` for the durable-plaintext rationale and
-        the inline-globals tradeoff.
+        mutated. ``globals`` and ``tweaks`` are dropped from this plaintext blob;
+        an authenticated encrypted envelope carries them for durable replay.
         """
-        if "globals" not in request:
+        if "globals" not in request and "tweaks" not in request:
             return request
         redacted = dict(request)
         redacted.pop("globals", None)
+        redacted.pop("tweaks", None)
         return redacted
+
+    @classmethod
+    def _validate_json_value(
+        cls,
+        value: Any,
+        *,
+        field: str,
+        seen: set[int] | None = None,
+        depth: int = 0,
+    ) -> None:
+        """Validate the deliberately narrow JSON value grammar used by overrides."""
+        if depth > _MAX_OVERRIDE_JSON_DEPTH:
+            raise InvalidRequestOverridesError(field)
+        if value is None or isinstance(value, bool):
+            return
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise InvalidRequestOverridesError(field) from None
+            return
+        if isinstance(value, int):
+            # Bound decimal conversion below Python's default 4,300-digit
+            # protection so behavior is stable on every supported interpreter.
+            if value.bit_length() > _MAX_OVERRIDE_INTEGER_BITS:
+                raise InvalidRequestOverridesError(field)
+            return
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise InvalidRequestOverridesError(field)
+            return
+        if not isinstance(value, (dict, list)):
+            raise InvalidRequestOverridesError(field)
+        if seen is None:
+            seen = set()
+        value_id = id(value)
+        if value_id in seen:
+            raise InvalidRequestOverridesError(field)
+        seen.add(value_id)
+        try:
+            if isinstance(value, dict):
+                for key, nested in value.items():
+                    if not isinstance(key, str):
+                        raise InvalidRequestOverridesError(field)
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError:
+                        raise InvalidRequestOverridesError(field) from None
+                    cls._validate_json_value(nested, field=field, seen=seen, depth=depth + 1)
+            else:
+                for nested in value:
+                    cls._validate_json_value(nested, field=field, seen=seen, depth=depth + 1)
+        finally:
+            seen.remove(value_id)
+
+    @classmethod
+    def _validated_overrides(cls, value: Any) -> dict[str, dict[str, Any]]:
+        """Return validated globals/tweaks only, rejecting all other envelope shapes."""
+        if not isinstance(value, dict) or not set(value).issubset(_REQUEST_OVERRIDE_FIELDS):
+            raise InvalidRequestOverridesError(_REQUEST_OVERRIDES_CONTAINER_FIELD)
+        overrides: dict[str, dict[str, Any]] = {}
+        for key, nested in value.items():
+            if not isinstance(nested, dict):
+                raise InvalidRequestOverridesError(key)
+            cls._validate_json_value(nested, field=key)
+            overrides[key] = nested
+        return overrides
+
+    def _persisted_request_metadata(self, *, job_id: UUID, flow_id: UUID, request: dict[str, Any]) -> dict[str, Any]:
+        """Build the atomic metadata payload for a background workflow row."""
+        supplied_overrides = self._validated_overrides(
+            {key: request[key] for key in _REQUEST_OVERRIDE_FIELDS if key in request}
+        )
+        # The API models default both fields to {}, so treat empty mappings as no
+        # override rather than encrypting an envelope for every ordinary run.
+        overrides = {key: value for key, value in supplied_overrides.items() if value}
+        metadata: dict[str, Any] = {"request": self._redact_request(request)}
+        if overrides:
+            from langflow.services.auth.utils import get_fernet
+
+            envelope = {
+                "version": _REQUEST_OVERRIDES_VERSION,
+                "job_id": str(job_id),
+                "flow_id": str(flow_id),
+                "overrides": overrides,
+            }
+            try:
+                plaintext = json.dumps(
+                    envelope,
+                    allow_nan=False,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode()
+            except (RecursionError, TypeError, UnicodeError, ValueError, OverflowError) as exc:
+                logger.warning(
+                    "Background request override serialization failed",
+                    job_id=str(job_id),
+                    flow_id=str(flow_id),
+                    stage="serialize",
+                    error_type=type(exc).__name__,
+                )
+                raise InvalidRequestOverridesError(_REQUEST_OVERRIDES_CONTAINER_FIELD) from None
+            except Exception as exc:  # noqa: BLE001 -- resource/server failures remain retryable
+                logger.error(
+                    "Background request override serialization unavailable",
+                    job_id=str(job_id),
+                    flow_id=str(flow_id),
+                    stage="serialize",
+                    error_type=type(exc).__name__,
+                )
+                raise RequestOverridesUnavailableError from None
+            try:
+                ciphertext = get_fernet(self.settings_service).encrypt(plaintext).decode("ascii")
+            except Exception as exc:  # noqa: BLE001 -- every crypto/config failure becomes the same safe error
+                logger.error(
+                    "Background request override encryption failed",
+                    job_id=str(job_id),
+                    flow_id=str(flow_id),
+                    stage="encrypt",
+                    error_type=type(exc).__name__,
+                )
+                raise RequestOverridesUnavailableError from None
+            metadata[_REQUEST_OVERRIDES_FORMAT_KEY] = _REQUEST_OVERRIDES_FORMAT
+            metadata[_REQUEST_OVERRIDES_KEY] = ciphertext
+        return metadata
+
+    def _decrypt_request_overrides(self, job: Job, metadata: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Authenticate, decrypt, bind, and validate a job's override envelope."""
+        has_marker = _REQUEST_OVERRIDES_FORMAT_KEY in metadata
+        has_ciphertext = _REQUEST_OVERRIDES_KEY in metadata
+        if not has_marker and not has_ciphertext:
+            # New no-override rows and safe legacy rows intentionally carry neither
+            # key. Plaintext values are rejected separately by reconstruction.
+            return {}
+        if not has_marker or not has_ciphertext or metadata[_REQUEST_OVERRIDES_FORMAT_KEY] != _REQUEST_OVERRIDES_FORMAT:
+            raise RequestOverridesCorruptedError
+        ciphertext = metadata[_REQUEST_OVERRIDES_KEY]
+        if not isinstance(ciphertext, str) or not ciphertext:
+            raise RequestOverridesCorruptedError
+
+        from langflow.services.auth.utils import get_fernet_for_decryption
+
+        try:
+            encoded_ciphertext = ciphertext.encode("ascii")
+        except UnicodeEncodeError as exc:
+            logger.error(
+                "Background request override ciphertext validation failed",
+                job_id=str(job.job_id),
+                flow_id=str(job.flow_id),
+                stage="validate",
+                error_type=type(exc).__name__,
+            )
+            raise RequestOverridesCorruptedError from None
+        except Exception as exc:  # noqa: BLE001 -- resource/server failures remain retryable
+            logger.error(
+                "Background request override ciphertext encoding unavailable",
+                job_id=str(job.job_id),
+                flow_id=str(job.flow_id),
+                stage="encode",
+                error_type=type(exc).__name__,
+            )
+            raise RequestOverridesUnavailableError from None
+
+        try:
+            plaintext = get_fernet_for_decryption(self.settings_service).decrypt(encoded_ciphertext)
+        except Exception as exc:  # noqa: BLE001 -- Fernet auth failure cannot distinguish bad key from tampering
+            logger.error(
+                "Background request override decryption failed",
+                job_id=str(job.job_id),
+                flow_id=str(job.flow_id),
+                stage="decrypt",
+                error_type=type(exc).__name__,
+            )
+            raise RequestOverridesUnavailableError from None
+
+        try:
+            envelope = json.loads(plaintext)
+            if not isinstance(envelope, dict) or set(envelope) != {"version", "job_id", "flow_id", "overrides"}:
+                raise RequestOverridesCorruptedError
+            if type(envelope["version"]) is not int or envelope["version"] != _REQUEST_OVERRIDES_VERSION:
+                raise RequestOverridesCorruptedError
+            if envelope["job_id"] != str(job.job_id) or envelope["flow_id"] != str(job.flow_id):
+                raise RequestOverridesCorruptedError
+            try:
+                overrides = self._validated_overrides(envelope["overrides"])
+            except InvalidRequestOverridesError:
+                raise RequestOverridesCorruptedError from None
+            if not overrides:
+                raise RequestOverridesCorruptedError
+        except RequestOverridesCorruptedError as exc:
+            logger.error(
+                "Background request override envelope validation failed",
+                job_id=str(job.job_id),
+                flow_id=str(job.flow_id),
+                stage="validate",
+                error_type=type(exc).__name__,
+            )
+            raise
+        except (RecursionError, TypeError, UnicodeError, ValueError, OverflowError) as exc:
+            logger.error(
+                "Background request override parsing failed",
+                job_id=str(job.job_id),
+                flow_id=str(job.flow_id),
+                stage="parse",
+                error_type=type(exc).__name__,
+            )
+            raise RequestOverridesCorruptedError from None
+        except Exception as exc:  # noqa: BLE001 -- resource/server failures remain retryable
+            logger.error(
+                "Background request override parsing unavailable",
+                job_id=str(job.job_id),
+                flow_id=str(job.flow_id),
+                stage="parse",
+                error_type=type(exc).__name__,
+            )
+            raise RequestOverridesUnavailableError from None
+        else:
+            return overrides
 
     @staticmethod
     async def _existing_job_for_dedupe(dedupe_key: str | None, user_id: UUID | None) -> UUID | None:
@@ -424,6 +838,10 @@ class BackgroundExecutionService(Service):
         pending = (job.job_metadata or {}).get("pending_request_id")
         if pending is not None and request_id != pending:
             return False
+        # Decrypt and validate before the single-flight claim or signal write. A
+        # key-rotation/configuration error must leave the pause and decision seam
+        # untouched so the caller can retry after restoring the key.
+        request = self._reconstruct_request(job)
         # Win the single-flight flip BEFORE writing the RESUME signal, so exactly one
         # RESUME row exists per suspend and a loser never strands a stray decision.
         if not await job_service.claim_suspended_for_resume(job_id, owner=self._owner):
@@ -433,7 +851,7 @@ class BackgroundExecutionService(Service):
             await self._enqueue(
                 job_id=job_id,
                 flow_id=job.flow_id,
-                request=self._reconstruct_request(job),
+                request=request,
                 user=self._user_stub(job.user_id),
             )
         except Exception:
@@ -476,19 +894,25 @@ class BackgroundExecutionService(Service):
         runs the IN_PROGRESS reconcile; the others skip it. The reconcile is also
         liveness-aware (``sweep_orphans`` only fails rows whose heartbeat is
         stale/absent), so even without the lock a booting worker can never flip a
-        sibling's actively-running, freshly-heartbeated job FAILED.
+        sibling's actively-running, freshly-heartbeated job FAILED. One more pass
+        runs after the lease TTL, for a run whose worker died just before this
+        boot and still looked fresh to the first pass.
 
         ``JobService.sweep_orphans`` does the durable reconcile (FAILED +
         worker_lost + terminal event). QUEUED workflow rows never started, so
         under at-least-once we re-enqueue them onto this worker's executor with a
         reconstructed request. Best-effort per job so one bad row can't block the
-        rest. Redis backend reconciles via its own watchdog.
+        rest. A real scaled Redis backend reconciles via its own watchdog; when
+        those modules are unavailable, the in-process fallback starts its local
+        periodic watchdog and performs this initial sweep.
         """
-        if self._is_redis:
-            return
         await self.start()
         job_service = get_job_service()
         lease_ttl = self._settings.background_lease_ttl_s
+        if self._is_redis:
+            if not self._scaled:
+                await job_service.sweep_orphans(lease_ttl_s=lease_ttl)
+            return
         # Single-flight the IN_PROGRESS reconcile: only the worker that wins the
         # lock fails orphans; the others skip (a non-blocking try-acquire). The
         # QUEUED re-enqueue below stays per-worker because each row is lease-claimed
@@ -502,6 +926,7 @@ class BackgroundExecutionService(Service):
         except Timeout:
             # Another worker is running the reconcile; skip ours.
             await logger.adebug("Another worker is sweeping orphans, skipping")
+        self._start_lease_expiry_sweep(lease_ttl)
         # Re-enqueue QUEUED workflow rows (at-least-once for not-yet-started work).
         # Each row is LEASE-claimed (single-flight) WITHOUT flipping it to
         # IN_PROGRESS, so two workers booting against the same DB cannot both
@@ -511,17 +936,69 @@ class BackgroundExecutionService(Service):
         # sweep would fail worker_lost. The runner's execute_with_status performs
         # the real QUEUED->IN_PROGRESS flip once it actually starts emitting.
         for job in await self._queued_workflow_jobs():
-            if not await job_service.claim_queued_lease(job.job_id, owner=self._owner, lease_ttl_s=lease_ttl):
+            lease_heartbeat = datetime.now(timezone.utc).isoformat()
+            if not await job_service.claim_queued_lease(
+                job.job_id,
+                owner=self._owner,
+                lease_ttl_s=lease_ttl,
+                heartbeat_at=lease_heartbeat,
+            ):
                 continue
-            request_dict = self._reconstruct_request(job)
+            try:
+                request_dict = self._reconstruct_request(job)
+            except RequestOverridesCorruptedError:
+                await job_service.fail_queued_job(
+                    job.job_id,
+                    owner=self._owner,
+                    heartbeat_at=lease_heartbeat,
+                    error=dict(_REQUEST_OVERRIDES_ERROR),
+                    event_type="run_failed",
+                )
+                continue
+            except RequestOverridesUnavailableError as exc:
+                await logger.aerror(
+                    "Background request overrides unavailable during startup recovery",
+                    job_id=str(job.job_id),
+                    flow_id=str(job.flow_id),
+                    stage="startup_restore",
+                    error_type=type(exc).__name__,
+                )
+                await job_service.release_queued_lease(
+                    job.job_id,
+                    owner=self._owner,
+                    heartbeat_at=lease_heartbeat,
+                )
+                continue
             user = self._user_stub(job.user_id)
-            with contextlib.suppress(Exception):
+            try:
                 await self._enqueue(
                     job_id=job.job_id,
                     flow_id=job.flow_id,
                     request=request_dict,
                     user=user,
                 )
+            except Exception as exc:  # noqa: BLE001
+                await logger.aerror(
+                    "Failed to re-enqueue queued workflow during startup recovery",
+                    job_id=str(job.job_id),
+                    flow_id=str(job.flow_id),
+                    stage="startup_enqueue",
+                    error_type=type(exc).__name__,
+                )
+                try:
+                    await job_service.release_queued_lease(
+                        job.job_id,
+                        owner=self._owner,
+                        heartbeat_at=lease_heartbeat,
+                    )
+                except Exception as release_exc:  # noqa: BLE001
+                    await logger.aerror(
+                        "Failed to release queued workflow lease after enqueue error",
+                        job_id=str(job.job_id),
+                        flow_id=str(job.flow_id),
+                        stage="startup_release",
+                        error_type=type(release_exc).__name__,
+                    )
         # Give up on runs that have sat suspended past their human-input deadline.
         with contextlib.suppress(Exception):
             await self.sweep_input_deadlines()
@@ -556,34 +1033,41 @@ class BackgroundExecutionService(Service):
             result = await session.exec(stmt)
             return list(result.all())
 
-    @staticmethod
-    def _reconstruct_request(job: Job) -> dict[str, Any]:
+    def _reconstruct_request(self, job: Job) -> dict[str, Any]:
         """Rebuild the request dict for a re-enqueued QUEUED job.
 
-        ``submit`` persists the original request body under
-        ``job_metadata["request"]`` so re-enqueue replays the ORIGINAL inputs
-        (input_value, tweaks, globals, files, partial-run ids, ...). Falls back
-        to a minimal default only for legacy rows written before the request was
-        persisted, so a pre-existing QUEUED job still re-runs rather than blocks.
+        ``submit`` persists replay-safe fields under ``job_metadata["request"]``
+        and globals/tweaks in an authenticated Fernet envelope beside it. Legacy
+        rows with no overrides keep their old fallback; legacy plaintext overrides
+        and malformed encrypted rows fail closed.
         """
         meta = job.job_metadata or {}
         persisted = meta.get("request")
         if isinstance(persisted, dict) and persisted:
-            return persisted
-        return {
-            "flow_id": str(job.flow_id),
-            "mode": "background",
-            "stream_protocol": meta.get("stream_protocol", "langflow"),
-            "session_id": meta.get("session_id"),
-            "input_value": meta.get("input_value", ""),
-        }
+            request = dict(persisted)
+        else:
+            request = {
+                "flow_id": str(job.flow_id),
+                "mode": "background",
+                "stream_protocol": meta.get("stream_protocol", "langflow"),
+                "session_id": meta.get("session_id"),
+                "input_value": meta.get("input_value", ""),
+            }
+        # Pre-fix v2 requests always included empty override defaults. They carry
+        # no value and are safe to normalize away; every other plaintext shape
+        # remains a fail-closed downgrade attempt.
+        for key in _REQUEST_OVERRIDE_FIELDS.intersection(request):
+            value = request.pop(key)
+            if not isinstance(value, dict) or value:
+                raise RequestOverridesCorruptedError
+        return {**request, **self._decrypt_request_overrides(job, meta)}
 
     @staticmethod
     def _user_stub(user_id: UUID | None) -> UserRead | None:
         """A minimal UserRead carrying only ``id``.
 
-        The default frame source only reads ``user.id`` (to fetch the flow), so
-        a partial object is sufficient. Returns None for legacy ownerless jobs.
+        The default frame source reloads the user by ``id`` before checking
+        current privileges and fetching the flow. Returns None for legacy ownerless jobs.
         """
         if user_id is None:
             return None
@@ -628,6 +1112,10 @@ class BackgroundExecutionService(Service):
             StreamAdapterContext(
                 run_id=str(job_id),
                 thread_id=request.get("session_id") or str(flow_id),
+                # ``submit`` persists the whole request body, so the replayed
+                # stream is narrowed exactly like the live one. Legacy rows
+                # written before the field existed default to today's behavior.
+                expose_graph_state=request.get("expose_graph_state", True),
             ),
         )
 

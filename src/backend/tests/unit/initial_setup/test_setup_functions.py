@@ -3,8 +3,10 @@ from copy import deepcopy
 from uuid import uuid4
 
 import pytest
+from langflow.initial_setup.constants import STARTER_FOLDER_NAME
 from langflow.initial_setup.setup import (
     get_or_create_default_folder,
+    get_or_create_starter_folder,
     session_scope,
     update_projects_components_with_latest_component_versions,
 )
@@ -25,6 +27,34 @@ async def test_get_or_create_default_folder_creation() -> None:
         folder = await get_or_create_default_folder(session, test_user_id)
         assert folder.name == DEFAULT_FOLDER_NAME, "The project name should match the default."
         assert hasattr(folder, "id"), "The project should have an 'id' attribute after creation."
+        stored_folder = await session.get(Folder, folder.id)
+        assert stored_folder is not None
+        assert stored_folder.is_personal is True
+
+
+@pytest.mark.usefixtures("client")
+async def test_get_or_create_default_folder_marks_existing_default_personal() -> None:
+    test_user_id = uuid4()
+    async with session_scope() as session:
+        existing = Folder(user_id=test_user_id, name=DEFAULT_FOLDER_NAME)
+        session.add(existing)
+        await session.flush()
+        await get_or_create_default_folder(session, test_user_id)
+        assert existing.is_personal is True
+
+
+async def test_get_or_create_starter_folder_ignores_user_owned_name_collision(async_session) -> None:
+    """A user project named like the reserved project must not become the system Starter Project."""
+    user_folder = Folder(user_id=uuid4(), name=STARTER_FOLDER_NAME, description="User project")
+    async_session.add(user_folder)
+    await async_session.flush()
+
+    starter_folder = await get_or_create_starter_folder(async_session)
+
+    assert starter_folder.user_id is None
+    assert starter_folder.id != user_folder.id
+    matching_folders = (await async_session.exec(select(Folder).where(Folder.name == STARTER_FOLDER_NAME))).all()
+    assert {folder.id for folder in matching_folders} == {user_folder.id, starter_folder.id}
 
 
 @pytest.mark.usefixtures("client")
@@ -82,6 +112,7 @@ async def test_get_or_create_default_folder_respects_rename() -> None:
         stmt = select(Folder).where(Folder.id == original_id)
         folder_row = (await session.exec(stmt)).first()
         assert folder_row is not None
+        assert folder_row.is_personal is True
         folder_row.name = renamed_folder_name
         session.add(folder_row)
         await session.flush()
@@ -96,6 +127,9 @@ async def test_get_or_create_default_folder_respects_rename() -> None:
         assert folder_second.name == renamed_folder_name, (
             "The folder's user-assigned name must be preserved across calls."
         )
+        stored_folder = await session.get(Folder, original_id)
+        assert stored_folder is not None
+        assert stored_folder.is_personal is True
 
         # There should still be exactly one folder for this user — no phantom duplicate.
         all_folders_stmt = select(Folder).where(Folder.user_id == test_user_id)
@@ -131,6 +165,7 @@ async def test_get_or_create_default_folder_respects_other_existing_folder() -> 
         all_folders = (await session.exec(all_folders_stmt)).all()
         folder_names = sorted(f.name for f in all_folders)
         assert folder_names == [other_folder_name], f"No new default folder should be created; found: {folder_names}"
+        assert all_folders[0].is_personal is False
 
 
 def _make_all_types_dict():
@@ -365,3 +400,44 @@ def test_update_components_syncs_module_for_in_tree_components():
 
     merged = result["nodes"][0]["data"]["node"]["metadata"]
     assert merged["module"] == "lfx.components.test.test_component.TestComponent"
+
+
+def test_update_components_syncs_metadata_for_skipped_language_model():
+    """Refreshing skipped dynamic components must keep source metadata consistent."""
+    project_data = {
+        "nodes": [
+            {
+                "data": {
+                    "type": "LanguageModelComponent",
+                    "node": {
+                        "metadata": {"code_hash": "old-hash", "module": "old.module"},
+                        "template": {
+                            "_type": "Component",
+                            "code": {"type": "code", "value": "old source"},
+                            "model": {"value": "persisted-model"},
+                        },
+                    },
+                }
+            }
+        ],
+        "edges": [],
+    }
+    all_types_dict = {
+        "models_and_agents": {
+            "LanguageModelComponent": {
+                "metadata": {"code_hash": "new-hash", "module": "new.module"},
+                "template": {
+                    "_type": "Component",
+                    "code": {"type": "code", "value": "new source"},
+                    "model": {"value": "default-model"},
+                },
+            }
+        }
+    }
+
+    result = update_projects_components_with_latest_component_versions(project_data, all_types_dict)
+    node = result["nodes"][0]["data"]["node"]
+
+    assert node["template"]["code"]["value"] == "new source"
+    assert node["template"]["model"]["value"] == "persisted-model"
+    assert node["metadata"] == {"code_hash": "new-hash", "module": "new.module"}

@@ -43,6 +43,8 @@ from lfx.extension.errors import (
     ExtensionError,
     ExtensionErrorCollection,
 )
+from lfx.extension.integration_compat import IntegrationVersionError, check_integration_runtime
+from lfx.extension.integration_manifest import resolve_integration_manifest
 from lfx.extension.manifest import (
     DEFERRED_FIELDS,
     ExtensionManifest,
@@ -253,23 +255,6 @@ def _validate_manifest_phase(root: Path, report: ValidateReport) -> ManifestSour
         msg = "manifest discovery returned an inconsistent result"
         raise RuntimeError(msg)
 
-    # Detect multi-bundle BEFORE model_validate so the dedicated discriminant
-    # fires reliably even if other manifest fields are also wrong.
-    bundles = raw_data.get("bundles") if isinstance(raw_data, dict) else None
-    if isinstance(bundles, list) and len(bundles) > 1:
-        report.errors.add_error(
-            ExtensionError(
-                code="multi-bundle-unsupported",
-                message=(
-                    f"Manifest declares {len(bundles)} bundles; v0 accepts exactly one. "
-                    "Multi-bundle support is deferred to a future milestone."
-                ),
-                location=f"{source_path}:bundles",
-                hint=("Split each bundle into its own Extension distribution until multi-bundle support ships."),
-            )
-        )
-        return None
-
     # Detect deferred fields BEFORE model_validate so that authors get a clean
     # discriminant rather than a generic schema error wall.
     deferred_present: list[str] = []
@@ -296,7 +281,18 @@ def _validate_manifest_phase(root: Path, report: ValidateReport) -> ManifestSour
         return None
 
     try:
+        check_integration_runtime(raw_data)
         manifest = ExtensionManifest.model_validate(raw_data)
+    except IntegrationVersionError as exc:
+        report.errors.add_error(
+            ExtensionError(
+                code="lfx-version-too-old",
+                message=str(exc),
+                location=str(source_path),
+                hint="Upgrade lfx; the integration reference does not need to be rewritten.",
+            )
+        )
+        return None
     except ValidationError as exc:
         summary, _ = _format_pydantic_error(exc)
         report.errors.add_error(
@@ -880,15 +876,19 @@ def validate_extension(
 
     manifest = source.manifest
 
-    # Pass 2 + 3 per bundle.  v0 schema-validates length<=1 already, so this
-    # loop runs once in practice; written generically so the plumbing is in
-    # place when multi-bundle ships.
+    # Pass 2 + 3 independently for every declared bundle.
     for bundle in manifest.bundles:
         resolved, path_error = _resolve_bundle_path(root_path, bundle.path)
         if path_error is not None or resolved is None:
             if path_error is not None:
                 report.errors.add_error(path_error)
             continue
+        for reference in manifest.integrations:
+            if reference.bundle != bundle.name:
+                continue
+            _, integration_error = resolve_integration_manifest(resolved, reference)
+            if integration_error is not None:
+                report.errors.add_error(integration_error)
         summary = _scan_bundle(bundle.name, resolved, report.errors)
         # Count files we actually scanned for ``bundle_files_scanned`` stat.
         report.bundle_files_scanned += sum(1 for _ in summary.bundle_root.rglob("*.py") if _.is_file())

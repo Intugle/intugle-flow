@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from lfx.mcp.redact import is_sensitive_field
+
 if TYPE_CHECKING:
     from lfx.mcp.client import LangflowClient
 
@@ -83,6 +85,45 @@ def search_registry(
     return results
 
 
+def _field_description(field_name: str, field_data: dict[str, Any]) -> dict[str, Any]:
+    """Return the safe, useful configuration metadata for one field."""
+    field_info: dict[str, Any] = {
+        "name": field_name,
+        "type": field_data.get("type", ""),
+    }
+    if field_data.get("required"):
+        field_info["required"] = True
+
+    options = field_data.get("options")
+    if isinstance(options, list) and options:
+        field_info["options"] = options
+    if field_data.get("conditional_options"):
+        field_info["conditional_options"] = field_data["conditional_options"]
+    for flag in ("combobox", "list"):
+        if field_data.get(flag):
+            field_info[flag] = True
+
+    # Defaults help the Assistant omit optional fields safely, but never expose
+    # a credential through discovery metadata. A load_from_db value is a global
+    # variable *name*, not a default: advertising it invites the Assistant to
+    # send it back as a literal, which would sever the variable binding.
+    is_secret = (
+        is_sensitive_field(field_name)
+        or field_data.get("password") is True
+        or "secret" in str(field_data.get("type", "")).lower()
+    )
+    if "value" in field_data and not is_secret and not field_data.get("load_from_db"):
+        field_info["default"] = field_data["value"]
+
+    range_spec = field_data.get("range_spec")
+    if isinstance(range_spec, dict):
+        field_info["range_spec"] = {
+            key: range_spec[key] for key in ("min", "max", "step", "step_type") if key in range_spec
+        }
+
+    return field_info
+
+
 def describe_component(registry: dict[str, dict], component_type: str) -> dict[str, Any]:
     """Describe a component type's inputs, outputs, and fields. Pure function."""
     if component_type not in registry:
@@ -91,22 +132,42 @@ def describe_component(registry: dict[str, dict], component_type: str) -> dict[s
         raise ValueError(msg)
 
     tmpl = registry[component_type]
-    outputs = [{"name": o["name"], "types": o.get("types", [])} for o in tmpl.get("outputs", [])]
+    outputs = []
+    loop_inputs = []
+    for o in tmpl.get("outputs", []):
+        entry: dict[str, Any] = {"name": o["name"], "types": o.get("types", [])}
+        if o.get("allows_loop"):
+            # An allows_loop output doubles as the loop-feedback target (Loop.item):
+            # surface it as an input too, or the agent cannot discover loop wiring.
+            entry["allows_loop"] = True
+            types = o.get("types") or []
+            selected = o.get("selected") or (types[0] if types else "Message")
+            loop_inputs.append(
+                {
+                    "name": o["name"],
+                    "input_types": [selected, *(o.get("loop_types") or [])],
+                    "type": "loop",
+                    "required": False,
+                    "description": "Loop feedback input: connect the loop body's final output back here.",
+                }
+            )
+        outputs.append(entry)
 
-    # Component supports tool mode if any INPUT field has tool_mode=True. This
-    # mirrors the runtime authority in Component._handle_tool_mode and matches
-    # what makes the Tool Mode toggle render in the canvas. Output-based
-    # tool_mode is also accepted for backward compat with components that
-    # declared the flag on the output side instead of the input.
+    # Tool mode = any INPUT field with tool_mode=True, or the class opting in via
+    # add_tool_output — both halves of Component._handle_tool_mode, the runtime
+    # authority. Output-side tool_mode marks which outputs a toolset exposes, not
+    # whether the component has one (89 of the 127 bundled components set it,
+    # ChatInput included), so advertising on it promised a toolset that the
+    # runtime never creates.
     template_fields = tmpl.get("template", {})
     tool_mode_inputs = [
         name for name, fdata in template_fields.items() if isinstance(fdata, dict) and fdata.get("tool_mode")
     ]
-    tool_mode_outputs = [o["name"] for o in tmpl.get("outputs", []) if o.get("tool_mode")]
-    if tool_mode_inputs or tool_mode_outputs:
-        uses = ", ".join(tool_mode_inputs or tool_mode_outputs)
-        label = "tool inputs" if tool_mode_inputs else "uses"
-        description = f"Wraps this component as a Tool ({label}: {uses}). Connect to an Agent's 'tools' input."
+    if tool_mode_inputs or tmpl.get("add_tool_output"):
+        description = "Wraps this component as a Tool"
+        if tool_mode_inputs:
+            description += f" (tool inputs: {', '.join(tool_mode_inputs)})"
+        description += ". Connect to an Agent's 'tools' input."
         outputs.append(
             {
                 "name": "component_as_tool",
@@ -116,6 +177,7 @@ def describe_component(registry: dict[str, dict], component_type: str) -> dict[s
         )
     fields = []
     advanced_fields: list[str] = []
+    constrained_advanced_fields = []
     inputs = []
     for fname, fdata in tmpl.get("template", {}).items():
         if not isinstance(fdata, dict):
@@ -136,14 +198,18 @@ def describe_component(registry: dict[str, dict], component_type: str) -> dict[s
         elif fdata.get("show", True) and fdata.get("type") and fname != "code":
             if is_advanced:
                 advanced_fields.append(fname)
+                # configure_component enforces options/range_spec on advanced
+                # fields too, so the Assistant must be able to discover them.
+                # Kept out of `fields`, which lists non-advanced fields only.
+                if fdata.get("options") or fdata.get("conditional_options") or fdata.get("range_spec"):
+                    constrained_advanced_fields.append(_field_description(fname, fdata))
             else:
-                field_info: dict[str, Any] = {
-                    "name": fname,
-                    "type": fdata.get("type", ""),
-                }
-                if fdata.get("required"):
-                    field_info["required"] = True
-                fields.append(field_info)
+                fields.append(_field_description(fname, fdata))
+
+    # Template wins on a name collision (mirrors connect.py's priority):
+    # never describe the same port twice.
+    template_input_names = {name for name, fdata in template_fields.items() if isinstance(fdata, dict) and fdata}
+    loop_inputs = [li for li in loop_inputs if li["name"] not in template_input_names]
 
     result: dict[str, Any] = {
         "type": component_type,
@@ -151,15 +217,16 @@ def describe_component(registry: dict[str, dict], component_type: str) -> dict[s
         "display_name": tmpl.get("display_name", component_type),
         "description": tmpl.get("description", ""),
         "outputs": outputs,
-        "inputs": inputs,
+        "inputs": [*inputs, *loop_inputs],
     }
     if fields:
         result["fields"] = fields
     if advanced_fields:
         result["advanced_fields"] = sorted(advanced_fields)
-    # Surface deprecation flags so the agent knows when it explicitly
-    # named a legacy/beta component (search_registry hides them, but the
-    # agent can still describe one by exact name).
+    if constrained_advanced_fields:
+        result["constrained_advanced_fields"] = constrained_advanced_fields
+    # search_registry hides legacy/beta, but describe-by-exact-name still
+    # reaches them — flag so the agent knows what it picked.
     if tmpl.get("legacy"):
         result["legacy"] = True
     if tmpl.get("beta"):

@@ -11,6 +11,7 @@ export const NoMemorySelected = () => {
       aria-atomic="true"
       aria-labelledby="no-memory-selected-title"
       aria-describedby="no-memory-selected-description"
+      data-testid="memories-no-selection"
     >
       <span aria-hidden="true">
         <IconComponent

@@ -1,7 +1,14 @@
 """Unit tests for the Python REPL hardening helpers."""
 
+import types
+
 import pytest
-from lfx.utils.python_repl_security import safe_builtins, validate_code_safety
+from lfx.utils.python_repl_security import (
+    _ModuleProxy,
+    import_allowed_module,
+    safe_builtins,
+    validate_code_safety,
+)
 
 
 class TestSafeBuiltins:
@@ -129,6 +136,31 @@ class TestValidateCodeSafety:
             validate_code_safety("print('unterminated")
 
 
+class TestMatchClassAttributes:
+    @pytest.mark.parametrize("attribute", ["__class__", "__name__", "gi_frame", "f_globals", "format", "attrgetter"])
+    def test_rejects_blocked_keyword_attributes(self, attribute):
+        code = f"match value:\n    case Record({attribute}=_):\n        pass"
+        with pytest.raises(ValueError, match=f"Access to attribute '{attribute}' is not allowed"):
+            validate_code_safety(code)
+
+    @pytest.mark.parametrize(
+        "pattern",
+        ["Record(name=name)", "Record()", "Record(item=Record(name=name))", "[Record(name=name)]", "1", "name", "_"],
+    )
+    def test_preserves_benign_class_patterns(self, pattern):
+        validate_code_safety(f"match value:\n    case {pattern}:\n        pass")
+
+    @pytest.mark.parametrize("pattern", ["Record(item=Record(__class__=_))", "Record.__class__()"])
+    def test_checks_nested_pattern_nodes(self, pattern):
+        with pytest.raises(ValueError, match="Access to attribute '__class__' is not allowed"):
+            validate_code_safety(f"match value:\n    case {pattern}:\n        pass")
+
+    @pytest.mark.parametrize("pattern", ["Record(name, count)", "Record(_)", "Record(item=Record(_))", "int(1)"])
+    def test_rejects_positional_class_patterns(self, pattern):
+        with pytest.raises(ValueError, match="Positional class patterns are not allowed in saved Python Interpreter"):
+            validate_code_safety(f"match value:\n    case {pattern}:\n        pass")
+
+
 class TestFormatterSinkBypassesAreBlocked:
     """Env-canary regression for the sibling-formatter sandbox bypass.
 
@@ -254,9 +286,76 @@ class TestEnsureCodeExecutionEnabled:
 
         monkeypatch.setattr(
             "lfx.services.deps.get_settings_service",
-            lambda: SimpleNamespace(settings=SimpleNamespace(allow_custom_components=True)),
+            lambda: SimpleNamespace(
+                settings=SimpleNamespace(
+                    allow_custom_components=True,
+                    block_code_interpreter_components=False,
+                )
+            ),
         )
         ensure_code_execution_enabled()  # must not raise
+
+    def test_blocks_when_code_interpreter_components_disabled(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from lfx.utils.python_repl_security import CodeExecutionDisabledError, ensure_code_execution_enabled
+
+        monkeypatch.setattr(
+            "lfx.services.deps.get_settings_service",
+            lambda: SimpleNamespace(
+                settings=SimpleNamespace(
+                    allow_custom_components=True,
+                    block_code_interpreter_components=True,
+                )
+            ),
+        )
+        with pytest.raises(CodeExecutionDisabledError, match="block_code_interpreter_components"):
+            ensure_code_execution_enabled()
+
+    @pytest.mark.parametrize("superuser", [None, False, "true", 1])
+    def test_admin_only_blocks_missing_or_non_admin_principal(self, monkeypatch, superuser):
+        """Missing identity and truthy non-boolean flags cannot grant administrator access."""
+        from types import SimpleNamespace
+
+        from lfx.services.model_provider_policy import (
+            reset_current_model_provider_policy_context,
+            set_current_model_provider_policy_context,
+        )
+        from lfx.utils.python_repl_security import CodeExecutionDisabledError, ensure_code_execution_enabled
+
+        settings = SimpleNamespace(allow_custom_components=True, custom_component_admin_only=True)
+        monkeypatch.setattr("lfx.services.deps.get_settings_service", lambda: SimpleNamespace(settings=settings))
+        token = set_current_model_provider_policy_context(
+            user_id="local-user" if superuser is not None else None,
+            attributes={"is_superuser": superuser},
+        )
+        try:
+            with pytest.raises(CodeExecutionDisabledError, match="restricted to administrators"):
+                ensure_code_execution_enabled()
+        finally:
+            reset_current_model_provider_policy_context(token)
+
+    def test_admin_only_allows_bound_administrator(self, monkeypatch):
+        """An administrator can execute code without elevating the next unbound caller."""
+        from types import SimpleNamespace
+
+        from lfx.services.model_provider_policy import (
+            reset_current_model_provider_policy_context,
+            set_current_model_provider_policy_context,
+        )
+        from lfx.utils.python_repl_security import CodeExecutionDisabledError, ensure_code_execution_enabled
+
+        settings = SimpleNamespace(allow_custom_components=True, custom_component_admin_only=True)
+        monkeypatch.setattr("lfx.services.deps.get_settings_service", lambda: SimpleNamespace(settings=settings))
+        token = set_current_model_provider_policy_context(user_id="local-admin", attributes={"is_superuser": True})
+        try:
+            ensure_code_execution_enabled()
+        finally:
+            reset_current_model_provider_policy_context(token)
+
+        # An administrator's completed run must not elevate the next unbound caller.
+        with pytest.raises(CodeExecutionDisabledError, match="restricted to administrators"):
+            ensure_code_execution_enabled()
 
     def test_allows_when_services_layer_absent(self, monkeypatch):
         """An absent services layer (ImportError) is a local/trusted context -> allowed."""
@@ -288,3 +387,223 @@ class TestEnsureCodeExecutionEnabled:
         monkeypatch.setattr("lfx.services.deps.get_settings_service", _boom)
         with pytest.raises(RuntimeError, match="settings stack exploded"):
             ensure_code_execution_enabled()
+
+    def test_import_error_from_settings_service_propagates(self, monkeypatch):
+        """An ImportError inside the registered settings stack must not fail open."""
+        from lfx.utils.python_repl_security import ensure_code_execution_enabled
+
+        def _boom():
+            error = "settings dependency failed to import"
+            raise ImportError(error)
+
+        monkeypatch.setattr("lfx.services.deps.get_settings_service", _boom)
+        with pytest.raises(ImportError, match="settings dependency failed to import"):
+            ensure_code_execution_enabled()
+
+
+class TestModuleProxy:
+    """H1-3980271: transitive public-attribute chains off allow-listed modules.
+
+    get_globals() used to inject the *real* module objects, so
+    ``json.codecs.sys.modules['os']`` (also ``re.enum.sys``, ``typing.sys``,
+    ``numpy.sys``) reached the host ``os`` module through ordinary public attributes
+    that neither the AST gate nor the dunder wildcard block. The components now inject
+    ``_ModuleProxy`` wrappers, which refuse those names and recursively re-wrap
+    sub-modules, so no real module object ever enters the sandbox.
+    """
+
+    @staticmethod
+    def _build_globals(global_imports: str) -> dict:
+        """Build exec globals the same way PythonREPLComponent.get_globals() does."""
+        globals_dict = {}
+        for name in [m.strip() for m in global_imports.split(",")]:
+            module_name, safe_module = import_allowed_module(name)
+            globals_dict[module_name] = safe_module
+        globals_dict["__builtins__"] = safe_builtins()
+        return globals_dict
+
+    def test_returns_proxied_module_and_name(self):
+        module_name, safe_module = import_allowed_module("json")
+        assert module_name == "json"
+        assert isinstance(safe_module, _ModuleProxy)
+        assert not isinstance(safe_module, types.ModuleType)
+
+    def test_legitimate_attributes_still_work(self):
+        """Common module usage is unaffected: functions, constants, classes."""
+        _, math_proxy = import_allowed_module("math")
+        assert math_proxy.sqrt(16) == 4
+        assert math_proxy.pi == pytest.approx(3.14159, rel=1e-6)
+
+        _, json_proxy = import_allowed_module("json")
+        assert json_proxy.loads(json_proxy.dumps({"a": 1})) == {"a": 1}
+        assert json_proxy.JSONDecodeError is not None
+
+    def test_submodule_attributes_are_recursively_wrapped(self):
+        """A public sub-module attribute (json.encoder) is itself a filtered proxy."""
+        _, json_proxy = import_allowed_module("json")
+        encoder = json_proxy.encoder
+        assert isinstance(encoder, _ModuleProxy)
+        # Legitimate nested usage still works through the proxy.
+        assert encoder.JSONEncoder().encode([1, 2]) == "[1, 2]"
+
+    @pytest.mark.parametrize(
+        "attr",
+        [
+            # Interpreter internals / module-system reach.
+            "sys",
+            "modules",
+            "builtins",
+            "importlib",
+            "loader",
+            "spec",
+            "meta_path",
+            "find_spec",
+            "exec_module",
+            # Host-powerful transitive bindings.
+            "os",
+            "subprocess",
+            "ctypes",
+            "ctypeslib",
+            "shutil",
+            "pathlib",
+            "io",
+            "socket",
+            # PoC chain hops.
+            "codecs",
+            "enum",
+            # Internal state / dunders must never be reachable.
+            "_module",
+            "__class__",
+            "__dict__",
+            "__getattribute__",
+        ],
+    )
+    def test_blocked_attributes_refused(self, attr):
+        _, json_proxy = import_allowed_module("json")
+        with pytest.raises(AttributeError, match="not allowed"):
+            getattr(json_proxy, attr)
+
+    def test_proxy_is_read_only(self):
+        _, json_proxy = import_allowed_module("json")
+        with pytest.raises(AttributeError, match="read-only"):
+            json_proxy.loads = lambda s: s
+        with pytest.raises(AttributeError, match="read-only"):
+            del json_proxy.loads
+
+    @pytest.mark.parametrize(
+        ("global_imports", "code", "expected_error"),
+        [
+            ("json", "os_mod = json.codecs.sys.modules['os']\nos_mod.system('id')", AttributeError),
+            ("re", "os_mod = re.enum.sys.modules['os']\nos_mod.popen('id')", ValueError),
+            ("typing", "os_mod = typing.sys.modules['os']\nos_mod.getpid()", ValueError),
+            ("json", "json.decoder.sys.modules['os'].getuid()", AttributeError),
+        ],
+    )
+    def test_reported_escape_chains_blocked(self, global_imports, code, expected_error):
+        """Public-attribute chains are refused by the import gate or module proxy."""
+        validate_code_safety(code)  # AST gate cannot see this attack class — by design
+        with pytest.raises(expected_error, match="not allowed"):
+            exec(code, self._build_globals(global_imports))  # noqa: S102 - test-only controlled exec
+
+    def test_numpy_escape_chain_blocked(self):
+        """NumPy imports require isolation before any transitive escape can run."""
+        code = "os_mod = numpy.sys.modules['os']\nos_mod.popen('id')"
+        validate_code_safety(code)
+        with pytest.raises(ValueError, match="not allowed in Global Imports"):
+            exec(code, self._build_globals("numpy"))  # noqa: S102 - test-only controlled exec
+
+    def test_numpy_ctypeslib_escape_chain_blocked(self):
+        """NumPy native-library loading cannot run in the host interpreter."""
+        code = "libc = numpy.ctypeslib.load_library('libSystem.B', '/usr/lib')\nlibc.system('id')"
+        validate_code_safety(code)  # AST gate cannot see this attack class — by design
+        with pytest.raises(ValueError, match="not allowed in Global Imports"):
+            exec(code, self._build_globals("numpy"))  # noqa: S102 - test-only controlled exec
+
+    def test_no_marker_written_end_to_end(self, tmp_path, monkeypatch):
+        """Full kill payload semantics: no file is written through the proxy chain."""
+        marker = tmp_path / "pwned"
+        monkeypatch.chdir(tmp_path)
+        code = "os_mod = json.codecs.sys.modules['os']\nos_mod.system('id > pwned')"
+        validate_code_safety(code)
+        with pytest.raises(AttributeError, match="not allowed"):
+            exec(code, self._build_globals("json"))  # noqa: S102 - test-only controlled exec
+        assert not marker.exists()
+        # Sanity: the gadget is real when unguarded (raw module injection).
+        raw_globals = {"json": __import__("json"), "__builtins__": safe_builtins()}
+        exec(code, raw_globals)  # noqa: S102 - test-only controlled exec
+        assert marker.exists()
+        marker.unlink()
+
+
+class TestGlobalImportRestrictions:
+    @pytest.mark.parametrize(
+        "module_name",
+        [
+            "builtins",
+            "os",
+            "os.path",
+            "sys",
+            "subprocess",
+            "ctypes",
+            "ctypes.util",
+            "importlib",
+            "importlib.util",
+            "pathlib",
+            "socket",
+            "io",
+            "posix",
+            "nt",
+            "_io",
+            "numpy.ctypeslib",
+            "numpy._core",
+            "numpy",
+            "pandas",
+            "timeit",
+            "pydoc",
+            "typing",
+            "re",
+            "json.encoder",
+            "statistics.random",
+            "custom_plugin",
+        ],
+    )
+    def test_rejects_host_capabilities_before_import(self, module_name, monkeypatch):
+        """Every import outside the safe set is refused before its initializer runs."""
+
+        def unexpected_import(name):
+            pytest.fail(f"Rejected module reached the host importer: {name}")
+
+        monkeypatch.setattr("lfx.utils.python_repl_security.importlib.import_module", unexpected_import)
+        with pytest.raises(ValueError, match="not allowed in Global Imports"):
+            import_allowed_module(module_name)
+
+    @pytest.mark.parametrize("module_name", ["math", "json", "statistics"])
+    def test_preserves_supported_module_imports(self, module_name):
+        name, proxy = import_allowed_module(module_name)
+        assert name == module_name
+        assert isinstance(proxy, _ModuleProxy)
+
+    def test_global_import_cannot_restore_eval(self):
+        """The ordinary AST check alone permits qualified calls to builtin functions."""
+        code = 'answer = builtins.eval("6 * 7")'
+        validate_code_safety(code)
+        with pytest.raises(ValueError, match="not allowed in Global Imports"):
+            import_allowed_module("builtins")
+
+    @pytest.mark.parametrize("legacy_tool", [False, True], ids=["interpreter", "legacy-tool"])
+    @pytest.mark.parametrize("global_imports", ["numpy,pandas", ["numpy", "pandas"]], ids=["string", "list"])
+    def test_components_reject_restricted_global_imports(self, legacy_tool, global_imports):
+        from lfx.components.tools.python_repl import PythonREPLToolComponent
+        from lfx.components.utilities.python_repl_core import PythonREPLComponent
+
+        component_class = PythonREPLToolComponent if legacy_tool else PythonREPLComponent
+        with pytest.raises(ValueError, match="not allowed in Global Imports"):
+            component_class().get_globals(global_imports)
+
+    def test_safe_modules_preserve_calculation_and_json_behavior(self):
+        _, math_module = import_allowed_module("math")
+        _, json_module = import_allowed_module("json")
+        _, statistics_module = import_allowed_module("statistics")
+        values = json_module.loads("[1, 2, 3]")
+        assert statistics_module.mean(values) == 2
+        assert math_module.sqrt(sum(values) + 3) == 3

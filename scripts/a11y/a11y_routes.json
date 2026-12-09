@@ -4,7 +4,8 @@
     "BASENAME is empty, so route paths start at /.",
     "ENABLE_CUSTOM_PARAM is false, so tenant/custom-prefix variants are not active.",
     "ENABLE_FILE_MANAGEMENT is true, so /assets routes are active.",
-    "ENABLE_KNOWLEDGE_BASES is true, so knowledge-base routes are active."
+    "ENABLE_KNOWLEDGE_BASES is true, so knowledge-base routes are active.",
+    "ENABLE_INTEGRATIONS is true, so the Connections surface is not kill-switched."
   ],
   "static": [
     {
@@ -102,19 +103,22 @@
       "id": "settings-messages",
       "path": "/settings/messages",
       "surface": "Messages settings page",
-      "ready": [{ "testId": "settings_menu_header" }]
+      "ready": [
+        { "testId": "settings_menu_header" },
+        {
+          "oneOf": [
+            { "role": "treegrid", "name": "Messages" },
+            { "role": "grid", "name": "Messages" },
+            { "role": "alert", "first": true }
+          ]
+        }
+      ]
     },
     {
-      "id": "settings-store",
-      "path": "/settings/store",
-      "surface": "Store API key settings page",
-      "ready": [{ "testId": "settings_menu_header" }]
-    },
-    {
-      "id": "account-delete",
-      "path": "/account/delete",
-      "surface": "Delete account page",
-      "ready": [{ "role": "button", "name": "delete", "first": true }]
+      "id": "settings-connections",
+      "path": "/settings/connections",
+      "surface": "Connections settings page",
+      "ready": [{ "testId": "add-connection" }, { "testId": "connections-search" }]
     }
   ],
   "dynamic": [
@@ -124,14 +128,10 @@
       "requiredData": "Flow ID"
     },
     {
-      "template": "/flow/:id/view",
-      "surface": "Flow view page",
-      "requiredData": "Flow ID"
-    },
-    {
       "template": "/playground/:id/",
       "surface": "Shared playground page",
-      "requiredData": "Shared flow/playground ID"
+      "requiredData": "Shared flow/playground ID (flow must have access_type PUBLIC)",
+      "coveredBy": "src/frontend/tests/a11y/shared-playground.a11y.spec.ts"
     },
     {
       "template": "/assets/knowledge-bases/:sourceId/chunks",
@@ -140,11 +140,6 @@
     }
   ],
   "gated": [
-    {
-      "path": "/admin",
-      "surface": "Admin page",
-      "currentBehavior": "Redirects to /flows for current user/session. Scan with an admin user."
-    },
     {
       "path": "/login",
       "surface": "Login page",
@@ -161,14 +156,9 @@
       "currentBehavior": "Redirects to /flows while authenticated. Scan in logged-out/no-auto-login mode."
     },
     {
-      "path": "/store",
-      "surface": "Store page",
-      "currentBehavior": "Redirects to /all when store guard blocks access. Scan only when store is available."
-    },
-    {
-      "path": "/store/:id/",
-      "surface": "Store detail page",
-      "currentBehavior": "Requires store access and store item ID."
+      "path": "/settings/migration",
+      "surface": "Migration settings page",
+      "currentBehavior": "Redirects to /settings unless the backend runs with LANGFLOW_FEATURE_INSTANCE_MIGRATION=true. Scan as a superuser with that flag on."
     }
   ],
   "excluded": [

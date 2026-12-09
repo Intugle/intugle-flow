@@ -11,9 +11,12 @@ This test suite covers all aspects of the logger module including:
 
 import builtins
 import contextlib
+import importlib
+import io
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -25,14 +28,84 @@ from lfx.log.logger import (
     VALID_LOG_LEVELS,
     InterceptHandler,
     SizedLogBuffer,
+    _build_redact_processor,
     add_serialized,
     buffer_writer,
     configure,
+    get_file_handler,
     log_buffer,
     setup_gunicorn_logger,
     setup_uvicorn_logger,
+    structlog_routes_to_stdlib,
 )
 from loguru import logger as loguru_logger
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE.sub("", text)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restore_process_logging_state():
+    """Restore every process-global logging object this module mutates.
+
+    The tests here call ``configure()`` dozens of times and edit
+    ``logging.root.handlers`` directly, which rewires *process-wide* state:
+    the structlog config, stdlib root handlers (InterceptHandler /
+    RotatingFileHandler pointed at since-deleted temp dirs), named-logger
+    levels (via LANGFLOW_LOG_LEVELS), and the ``lfx.log.logger`` module
+    globals. Under xdist that poisoned state leaks into whatever test the
+    worker picks up next -- observed on the release-1.11.3 CI run, where the
+    worker that had just finished this module hung indefinitely inside the
+    next test needing the full-app ``client`` fixture
+    (test_login.py::test_session_endpoint_rejects_expired_external_token),
+    freezing the whole Group 5 job to the 50-min step wall on py3.13. This
+    fixture snapshots the pre-module state and puts it back at module exit.
+    """
+    # ``import lfx.log.logger as ...`` would bind the *logger object* that
+    # ``lfx.log``'s ``__init__`` re-exports under the same name, not the module.
+    _lfx_log = importlib.import_module("lfx.log.logger")
+
+    orig_structlog_config = dict(structlog.get_config())
+    orig_root_handlers = logging.root.handlers[:]
+    orig_root_level = logging.root.level
+    orig_file_handler = _lfx_log._file_handler
+    orig_logger_levels = {
+        name: lg.level for name, lg in logging.Logger.manager.loggerDict.items() if isinstance(lg, logging.Logger)
+    }
+
+    yield
+
+    # structlog: reinstall the exact pre-module config (processor chain,
+    # wrapper_class -- which also carries configure()'s change fingerprint).
+    structlog.configure(**orig_structlog_config)
+
+    # stdlib root: drop handlers the module added (closing file handlers so
+    # they stop pointing into deleted temp dirs), then restore the original
+    # handler list and level. If the module's configure() calls replaced the
+    # lfx-managed file handler, the original one was already closed by
+    # setup_log_file(), so it must not be reinstalled.
+    current_file_handler = _lfx_log._file_handler
+    for handler in logging.root.handlers[:]:
+        if handler not in orig_root_handlers:
+            logging.root.removeHandler(handler)
+            if isinstance(handler, logging.handlers.RotatingFileHandler):
+                with contextlib.suppress(OSError, ValueError):
+                    handler.close()
+    restored_handlers = orig_root_handlers
+    if current_file_handler is not orig_file_handler:
+        restored_handlers = [h for h in orig_root_handlers if h is not orig_file_handler]
+        _lfx_log._file_handler = None
+    logging.root.handlers[:] = restored_handlers
+    logging.root.setLevel(orig_root_level)
+
+    # Named loggers whose levels configure() changed via LANGFLOW_LOG_LEVELS.
+    for name, level in orig_logger_levels.items():
+        lg = logging.Logger.manager.loggerDict.get(name)
+        if isinstance(lg, logging.Logger) and lg.level != level:
+            lg.setLevel(level)
 
 
 class TestConfigure:
@@ -127,11 +200,13 @@ class TestConfigure:
                     if isinstance(handler, logging.handlers.RotatingFileHandler):
                         logging.root.removeHandler(handler)
 
-    def test_configure_with_invalid_log_file_path(self):
+    def test_configure_with_invalid_log_file_path(self, tmp_path):
         """Test configure() with invalid log file path falls back to cache dir."""
         invalid_path = Path("/nonexistent/directory/log.txt")
 
-        configure(log_file=invalid_path)
+        with patch.object(importlib.import_module("lfx.log.logger"), "user_cache_dir", return_value=str(tmp_path)):
+            configure(log_file=invalid_path)
+        assert (tmp_path / "langflow.log").is_file()
         config = structlog._config
         assert config is not None
 
@@ -419,6 +494,116 @@ class TestInterceptHandler:
         self.mock_logger.info.assert_called_once_with("Message with string and 42")
 
 
+class TestInterceptHandlerReentrancy:
+    """Regression cover for the LE-2454 / #14776 logging cycle.
+
+    When structlog is backed by the stdlib factory, the structlog call inside
+    ``emit`` resolves to the same stdlib logger the handler is attached to, so the
+    record comes straight back in -- carrying the previous lap's rendered payload.
+    ``emit`` drops a record that arrives while the thread is already inside it.
+    """
+
+    # A regression here recurses until memory runs out. Cap the laps so the test
+    # fails an assert in milliseconds instead of taking CI down with it.
+    LAP_CAP = 10
+
+    def _record(self, message="boom"):
+        return logging.LogRecord(
+            name="gunicorn.error",
+            level=logging.ERROR,
+            pathname="test.py",
+            lineno=1,
+            msg=message,
+            args=(),
+            exc_info=None,
+        )
+
+    def test_reentrant_record_is_dropped(self):
+        """The record that re-enters emit() is dropped rather than forwarded again."""
+        handler = InterceptHandler()
+        forwarded = []
+
+        class CyclingLogger:
+            """Stands in for the stdlib-backed structlog logger that feeds emit()."""
+
+            def error(inner_self, message, **_kwargs):  # noqa: N805
+                forwarded.append(message)
+                if len(forwarded) > TestInterceptHandlerReentrancy.LAP_CAP:
+                    msg = "emit() cycled past the lap cap -- the re-entrancy guard is gone"
+                    raise AssertionError(msg)
+                # Exactly what the stdlib logger does in file mode: hand the
+                # rendered payload straight back to the handler that emitted it.
+                handler.emit(self._record(f"rendered({message})"))
+
+        with patch("structlog.get_logger", return_value=CyclingLogger()):
+            handler.emit(self._record())
+
+        assert forwarded == ["boom"]
+
+    def test_guard_is_released_after_a_successful_emit(self):
+        """A completed emit must not leave the thread's logging wedged shut."""
+        handler = InterceptHandler()
+        mock_logger = Mock()
+
+        with patch("structlog.get_logger", return_value=mock_logger):
+            handler.emit(self._record("first"))
+            handler.emit(self._record("second"))
+
+        assert [call.args[0] for call in mock_logger.error.call_args_list] == ["first", "second"]
+
+    def test_guard_is_released_after_handle_error(self):
+        """One malformed record must not silence every record after it."""
+        handler = InterceptHandler()
+        mock_logger = Mock()
+
+        with (
+            patch("structlog.get_logger", side_effect=RuntimeError("broken")),
+            patch.object(handler, "handleError") as mock_handle_error,
+        ):
+            handler.emit(self._record("explodes"))
+        assert mock_handle_error.called
+
+        with patch("structlog.get_logger", return_value=mock_logger):
+            handler.emit(self._record("still works"))
+        mock_logger.error.assert_called_once_with("still works")
+
+
+class TestStructlogRoutesToStdlib:
+    """``structlog_routes_to_stdlib()`` is what callers check before intercepting."""
+
+    def test_false_without_a_log_file(self):
+        """Stdout mode renders directly, so an intercept terminates safely."""
+        configure(log_level="ERROR")
+
+        assert structlog_routes_to_stdlib() is False
+
+    def test_true_with_a_log_file(self, tmp_path):
+        """File mode routes structlog back through stdlib -- intercepting would cycle."""
+        configure(log_level="ERROR", log_file=tmp_path / "langflow.log")
+
+        assert structlog_routes_to_stdlib() is True
+
+
+class TestRootInterceptAcrossModes:
+    """The root intercept must not survive the switch into log-file mode.
+
+    ``--log-file`` carries no ``envvar``, so a JSON-mode process can install the
+    root intercept at import time (``json_mode and not log_file``) and only learn
+    about the log file on the next ``configure()``. Left in place, that handler is
+    the root-logger form of the LE-2454 cycle.
+    """
+
+    def test_root_intercept_is_dropped_when_a_log_file_arrives(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("LANGFLOW_LOG_ENV", "container")
+
+        configure(log_level="ERROR", log_env="container")
+        assert any(isinstance(h, InterceptHandler) for h in logging.root.handlers)
+
+        configure(log_level="ERROR", log_env="container", log_file=tmp_path / "langflow.log")
+
+        assert not any(isinstance(h, InterceptHandler) for h in logging.root.handlers)
+
+
 class TestSetupFunctions:
     """Test suite for setup_uvicorn_logger() and setup_gunicorn_logger()."""
 
@@ -692,12 +877,14 @@ class TestProductionObservability:
         assert rec["internal_key"] == "***"
         assert rec["safe"] == "ok"
 
-    def test_traceback_locals_disabled_by_default(self, capsys):
+    def test_traceback_locals_disabled_by_default(self, capsys, monkeypatch):
+        monkeypatch.delenv("LANGFLOW_LOG_TRACE_LOCALS", raising=False)
         configure(log_env="container", log_level="DEBUG", cache=False)
         log = structlog.get_logger("locals.test")
-        secret_var = "sk-do-not-leak"  # pragma: allowlist secret # noqa: F841, S105
 
         def emit():
+            # Must live in a traced frame, or the assertion below passes with locals on.
+            secret_var = "sk-do-not-leak"  # pragma: allowlist secret # noqa: F841, S105
             try:
                 msg = "boom"
                 raise RuntimeError(msg)
@@ -730,6 +917,48 @@ class TestProductionObservability:
         rendered = json.dumps(records[-1])
         assert "marker-locals-on" in rendered
 
+    def test_console_traceback_locals_disabled_by_default(self, capsys, monkeypatch):
+        # The pretty console renderer is the default for `langflow run`. structlog's rich
+        # formatter shows frame locals unless told otherwise, which printed settings env
+        # values (e.g. a database URL with its password) when startup validation failed.
+        monkeypatch.delenv("LANGFLOW_LOG_TRACE_LOCALS", raising=False)
+        monkeypatch.setenv("LANGFLOW_PRETTY_LOGS", "true")
+        configure(log_env="", log_level="DEBUG", cache=False)
+        log = structlog.get_logger("locals.console")
+
+        def emit():
+            # Built at runtime: rich also prints the source lines around the raise, so a
+            # literal here would show up even with locals off.
+            secret_var = "-".join(["sk", "do", "not", "leak"])  # noqa: F841, FLY002
+            try:
+                msg = "boom"
+                raise RuntimeError(msg)
+            except RuntimeError:
+                log.exception("trace")
+
+        emit()
+        out = _strip_ansi(capsys.readouterr().out)
+        assert "RuntimeError: boom" in out
+        assert "sk-do-not-leak" not in out  # pragma: allowlist secret
+
+    def test_console_traceback_locals_enabled_via_opt_in(self, capsys, monkeypatch):
+        monkeypatch.setenv("LANGFLOW_LOG_TRACE_LOCALS", "true")
+        monkeypatch.setenv("LANGFLOW_PRETTY_LOGS", "true")
+        configure(log_env="", log_level="DEBUG", cache=False)
+        log = structlog.get_logger("locals.console.optin")
+
+        def emit():
+            # Built at runtime so only the locals panel, not the source excerpt, can render it.
+            traceable_marker = "-".join(["marker", "locals", "on"])  # noqa: F841, FLY002
+            try:
+                msg = "boom"
+                raise RuntimeError(msg)
+            except RuntimeError:
+                log.exception("trace")
+
+        emit()
+        assert "marker-locals-on" in _strip_ansi(capsys.readouterr().out)
+
     def test_intercept_handler_is_idempotent(self):
         # Two configure() calls must leave exactly one InterceptHandler
         # attached, with the second call's level winning. A regression here
@@ -743,6 +972,8 @@ class TestProductionObservability:
     def test_intercept_handler_not_installed_in_pretty_mode(self, monkeypatch):
         # Pretty/console mode must NOT route stdlib through structlog,
         # otherwise dev terminals get duplicated lines.
+        configure(log_env="container", log_level="DEBUG", cache=False)
+        assert any(isinstance(h, InterceptHandler) for h in logging.root.handlers)
         monkeypatch.setenv("LANGFLOW_PRETTY_LOGS", "true")
         configure(log_env="", log_level="DEBUG", cache=False)
         handlers = [h for h in logging.root.handlers if isinstance(h, InterceptHandler)]
@@ -850,17 +1081,215 @@ class TestProductionObservability:
         assert rec["users_tuple"][0]["token"] == "***"  # noqa: S105
         assert rec["users_tuple"][0]["name"] == "bob"
 
-    def test_redaction_depth_limit_documents_contract(self, capsys):
-        # The 4-level walk is a deliberate trade-off; this test pins it down
-        # so a future change to the depth constant has to be intentional.
+    def test_redaction_covers_deep_credentials(self, capsys):
         configure(log_env="container", log_level="DEBUG", cache=False)
         log = structlog.get_logger("redact.depth")
         marker = "leak-at-5"  # pragma: allowlist secret
         deep = {"l1": {"l2": {"l3": {"l4": {"password": marker}}}}}
         records = self._emit_and_parse(capsys, lambda: log.info("deep", payload=deep))
         rec = records[-1]
-        # At depth 5 (beyond the limit) the password value is passed through.
-        assert rec["payload"]["l1"]["l2"]["l3"]["l4"]["password"] == marker
+        assert marker not in json.dumps(rec)
+        assert rec["payload"]["l1"]["l2"]["l3"]["l4"]["password"] == "***"  # noqa: S105
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "x-api-key=log-credential-marker",
+            "https://example.com/api?view=short&X-Api-Key=log-credential-marker&limit=5",
+            "GET /api/v1/flows?x_api_key=log-credential-marker HTTP/1.1",
+            "/api/v1/flows?%78%2Dapi%2Dkey=log-credential-marker&view=short",
+            "/api?x-api-key=log-credential-marker&x-api-key=log-credential-marker&view=short",
+        ],
+    )
+    def test_redaction_covers_credentials_in_strings(self, capsys, text):
+        configure(log_env="container", log_level="INFO", cache=False)
+        records = self._emit_and_parse(capsys, lambda: structlog.get_logger().info(text, url=text))
+        assert "log-credential-marker" not in json.dumps(records)
+        assert records[-1]["event"] == text.replace("log-credential-marker", "***")
+        assert records[-1]["url"] == text.replace("log-credential-marker", "***")
+
+    def test_redaction_preserves_unrelated_strings(self, capsys):
+        configure(log_env="container", log_level="INFO", cache=False)
+        text = "GET /api?token_count=42&view=short HTTP/1.1"
+        records = self._emit_and_parse(capsys, lambda: structlog.get_logger().info(text))
+        assert records[-1]["event"] == text
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ('token="log-credential-marker"', 'token="***"'),
+            ("token='log-credential-marker'", "token='***'"),
+            ('token="log-credential-marker with spaces"', 'token="***"'),
+            ('token="log-credential-marker', "token=***"),
+            ("token='log-credential-marker with spaces", "token=***"),
+            (r'token="log-credential-marker\"tail"', 'token="***"'),
+            (r"token='log-credential-marker\'tail'", "token='***'"),
+            (
+                'Client(api_key="log-credential-marker", timeout=5)',  # pragma: allowlist secret
+                'Client(api_key="***", timeout=5)',
+            ),
+            (
+                '{"api_key": "log-credential-marker", "view": "short"}',  # pragma: allowlist secret
+                '{"api_key": "***", "view": "short"}',
+            ),
+            (
+                "{'token': 'log-credential-marker', 'view': 'short'}",  # pragma: allowlist secret
+                "{'token': '***', 'view': 'short'}",
+            ),
+        ],
+    )
+    def test_redaction_covers_quoted_credential_values(self, text, expected):
+        processor = _build_redact_processor(frozenset())
+        assert processor(None, "info", {"event": text})["event"] == expected
+
+    @pytest.mark.parametrize("log_env", ["container", "container_json", "container_csv", ""])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Client(api_key="log-credential-marker", timeout=5)',  # pragma: allowlist secret
+            '{"api_key":"log-credential-marker", "view":"short"}',  # pragma: allowlist secret
+        ],
+    )
+    def test_file_formatter_redacts_foreign_quoted_credentials(self, tmp_path, log_env, text):
+        log_file = tmp_path / "foreign-credentials.log"
+        configure(log_env=log_env, log_level="INFO", log_file=log_file, cache=False)
+        record = logging.LogRecord("third_party.credentials", logging.INFO, __file__, 0, text, (), None)
+        get_file_handler().handle(record)
+        get_file_handler().flush()
+        output = log_file.read_text()
+        assert "log-credential-marker" not in output
+        event = json.loads(output)["event"] if log_env in {"container", "container_json"} else output.rstrip()
+        assert event == text.replace("log-credential-marker", "***")
+
+    def test_extra_redact_keys_apply_to_query_parameters(self, capsys, monkeypatch):
+        monkeypatch.setenv("LANGFLOW_LOG_REDACT_KEYS", "session_id")
+        configure(log_env="container", log_level="INFO", cache=False)
+        records = self._emit_and_parse(
+            capsys,
+            lambda: structlog.get_logger().info("GET /api?session_id=log-credential-marker&view=short"),
+        )
+        assert records[-1]["event"] == "GET /api?session_id=***&view=short"
+
+    def test_redaction_covers_credential_alias_and_pairs(self, capsys):
+        configure(log_env="container", log_level="INFO", cache=False)
+        records = self._emit_and_parse(
+            capsys,
+            lambda: structlog.get_logger().info(
+                "headers",
+                x_api_key="log-credential-marker",  # pragma: allowlist secret
+                headers=[("x-api-key", "log-credential-marker"), ("accept", "application/json")],
+            ),
+        )
+        assert "log-credential-marker" not in json.dumps(records)
+        assert records[-1]["headers"][1] == ["accept", "application/json"]
+
+    @pytest.mark.parametrize("logger_name", ["uvicorn.access", "gunicorn.access"])
+    @pytest.mark.parametrize("file_mode", [False, True])
+    @pytest.mark.parametrize("log_env", ["container", "container_json", "container_csv", ""])
+    def test_access_logs_redact_query_credentials(self, capsys, tmp_path, monkeypatch, logger_name, file_mode, log_env):
+        log_file = tmp_path / "access.json" if file_mode else None
+        configure(log_env=log_env, log_level="INFO", log_file=log_file, cache=False)
+        access_logger = logging.getLogger(logger_name)
+        # Optional clients may install filters that remove the entire query first.
+        monkeypatch.setattr(access_logger, "filters", [])
+        old_handlers, old_propagate, old_level = access_logger.handlers, access_logger.propagate, access_logger.level
+        access_logger.handlers = [get_file_handler()] if file_mode else [InterceptHandler()]
+        access_logger.propagate = False
+        access_logger.setLevel(logging.INFO)
+        try:
+            access_logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:54321",
+                "GET",
+                "/api/v1/flows?x-api-key=log-credential-marker&view=short",
+                "1.1",
+                200,
+            )
+            if log_file:
+                for handler in logging.root.handlers:
+                    handler.flush()
+                output = log_file.read_text()
+            else:
+                output = capsys.readouterr().out
+            assert "log-credential-marker" not in output
+            if log_env in {"container", "container_json"}:
+                records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+                record = next(record for record in records if record.get("logger") == logger_name)
+                assert "/api/v1/flows?x-api-key=***&view=short" in record["event"]
+                assert record["event"].endswith('HTTP/1.1" 200')
+            else:
+                assert "/api/v1/flows?x-api-key=***&view=short" in _strip_ansi(output)
+        finally:
+            access_logger.handlers, access_logger.propagate, access_logger.level = (
+                old_handlers,
+                old_propagate,
+                old_level,
+            )
+
+    def test_redaction_bounds_cycles_and_extreme_depth(self):
+        processor = _build_redact_processor(frozenset())
+        cycle = {"safe": "ok"}
+        cycle["self"] = cycle
+        deep = {"x-api-key": "log-credential-marker"}
+        for _ in range(100):
+            deep = {"child": deep}
+        result = processor(None, "info", {"event": "bounded", "cycle": cycle, "deep": deep})
+        assert "log-credential-marker" not in json.dumps(result)
+        assert result["cycle"]["safe"] == "ok"
+
+    @pytest.mark.parametrize("log_env", ["container", "container_csv", ""])
+    @pytest.mark.parametrize("file_mode", [False, True])
+    def test_redaction_covers_query_credentials_in_tracebacks(self, capsys, tmp_path, log_env, file_mode):
+        log_file = tmp_path / "error.log" if file_mode else None
+        configure(log_env=log_env, log_level="INFO", log_file=log_file, cache=False)
+        try:
+            msg = "Request failed for https://example.com/api?x-api-key=log-credential-marker&view=short"
+            raise ValueError(msg)
+        except ValueError:
+            structlog.get_logger().exception("upstream request failed")
+        if log_file:
+            for handler in logging.root.handlers:
+                handler.flush()
+            output = log_file.read_text()
+        else:
+            output = capsys.readouterr().out
+        assert "log-credential-marker" not in output
+        assert "upstream request failed" in output
+        assert "ValueError" in output
+
+    @pytest.mark.parametrize("repetitions", [3, 60])
+    def test_pretty_tracebacks_redact_before_color_and_wrapping(self, repetitions):
+        output = io.StringIO()
+        configure(log_env="", log_level="INFO", output_file=output, cache=False)
+        credential = "abcde" * repetitions
+        try:
+            msg = f"https://example.com/api?x-api-key={credential}&view=short"
+            raise ValueError(msg)
+        except ValueError:
+            structlog.get_logger().exception("failed")
+        text = _strip_ansi(output.getvalue())
+        assert credential not in "".join(text.split())
+        assert "x-api-key=***&view=short" in "".join(text.split())
+        assert "ValueError" in text
+
+    @pytest.mark.parametrize("logger_name", ["uvicorn.error", "gunicorn.error"])
+    @pytest.mark.parametrize("log_env", ["container", "container_json", "container_csv", ""])
+    def test_file_formatter_redacts_foreign_exception_queries(self, tmp_path, logger_name, log_env):
+        log_file = tmp_path / "foreign-error.log"
+        configure(log_env=log_env, log_level="INFO", log_file=log_file, cache=False)
+        try:
+            msg = "https://example.com/api?x-api-key=log-credential-marker&view=short"
+            raise ValueError(msg)
+        except ValueError as exc:
+            record = logging.LogRecord(
+                logger_name, logging.ERROR, __file__, 0, "request failed", (), (type(exc), exc, exc.__traceback__)
+            )
+            get_file_handler().handle(record)
+        get_file_handler().flush()
+        output = log_file.read_text()
+        assert "log-credential-marker" not in output
+        assert "request failed" in output
+        assert "ValueError" in output
 
     def test_otel_processor_no_op_when_no_span(self, capsys):
         # OTel SDK may be installed but no span is active. Processor must
@@ -879,13 +1308,15 @@ class TestProductionObservability:
 class TestEdgeCasesAndErrorConditions:
     """Test suite for edge cases and error conditions."""
 
-    def test_configure_with_nonexistent_parent_directory(self):
+    def test_configure_with_nonexistent_parent_directory(self, tmp_path):
         """Test configure() handles non-existent parent directories gracefully."""
         # Create a path with non-existent parent directory
         nonexistent_path = Path("/definitely/nonexistent/directory/logfile.log")
 
         # Should not raise an exception
-        configure(log_file=nonexistent_path)
+        with patch.object(importlib.import_module("lfx.log.logger"), "user_cache_dir", return_value=str(tmp_path)):
+            configure(log_file=nonexistent_path)
+        assert (tmp_path / "langflow.log").is_file()
 
         config = structlog._config
         assert config is not None
@@ -1746,6 +2177,21 @@ class TestConfigureEarlyReturnFingerprint:
         configure(log_level="INFO", log_env="container", cache=False)
         second = structlog.get_config()["processors"]
         assert first is second, "identical configure() rebuilt the pipeline; early-return regressed"
+
+    def test_pretty_toggle_changes_renderer_and_stdlib_routing(self, monkeypatch):
+        """Changing the environment toggle must reconfigure otherwise identical calls."""
+        monkeypatch.setenv("LANGFLOW_PRETTY_LOGS", "false")
+        configure(log_level="INFO", log_env="", cache=False)
+        first = structlog.get_config()["processors"]
+        assert any(isinstance(h, InterceptHandler) for h in logging.root.handlers)
+
+        monkeypatch.setenv("LANGFLOW_PRETTY_LOGS", "true")
+        configure(log_level="INFO", log_env="", cache=False)
+        second = structlog.get_config()["processors"]
+
+        assert first is not second
+        assert any(isinstance(processor, structlog.dev.ConsoleRenderer) for processor in second)
+        assert not any(isinstance(h, InterceptHandler) for h in logging.root.handlers)
 
     def test_same_level_new_output_file_takes_effect(self):
         """Same level, new output_file must reconfigure (the lfx.run.base path).

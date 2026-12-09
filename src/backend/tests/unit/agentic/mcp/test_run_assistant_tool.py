@@ -21,15 +21,28 @@ DB session, mirroring ``test_template_create.py``.
 """
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
+from lfx.base.mcp.security import AGENTIC_USER_ID_ENV_VAR
+from lfx.services.catalog_policy import CatalogPolicySnapshot
 
 RUNNER_MODULE = "langflow.agentic.utils.assistant_runner"
 
 NEW_FLOW_DATA = {"nodes": [{"id": "ChatInput-abc"}], "edges": []}
+
+
+@pytest.fixture(autouse=True)
+def _trusted_assistant_authoring(monkeypatch):
+    """Exercise assistant operations in a deployment that permits this test author's code."""
+    from langflow.services.deps import get_settings_service
+
+    monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", False)
+
 
 EVENTS_WITH_FLOW = [
     {"event": "progress", "step": "generating_flow"},
@@ -76,6 +89,13 @@ def _context_stub() -> SimpleNamespace:
     )
 
 
+def _session_mock() -> AsyncMock:
+    session = AsyncMock()
+    # SQLAlchemy's add() API is synchronous even on AsyncSession.
+    session.add = MagicMock()
+    return session
+
+
 class TestRunAssistantToolRegistration:
     @pytest.mark.asyncio
     async def test_should_expose_run_assistant_tool_on_the_agentic_mcp_server(self):
@@ -88,13 +108,73 @@ class TestRunAssistantToolRegistration:
 
 
 class TestRunAssistantAndPersist:
+    @pytest.mark.parametrize(
+        "acting_user", [SimpleNamespace(is_superuser=False), None], ids=["non-admin", "missing-user"]
+    )
+    async def test_should_reject_non_admin_before_creating_flow_when_admin_only(self, acting_user):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        session = _session_mock()
+        session.get = AsyncMock(return_value=acting_user)
+        with (
+            patch(
+                "lfx.services.deps.get_settings_service",
+                return_value=SimpleNamespace(settings=SimpleNamespace(custom_component_admin_only=True)),
+            ),
+            patch(f"{RUNNER_MODULE}._ensure_flow", new_callable=AsyncMock) as ensure_flow,
+            pytest.raises(HTTPException) as exc,
+        ):
+            await run_assistant_and_persist(session=session, user_id=uuid4(), instruction="Build a component")
+
+        assert exc.value.status_code == 403
+        ensure_flow.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_allow_admin_to_create_flow_when_admin_only(self):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        user_id = uuid4()
+        created_flow = SimpleNamespace(id=uuid4(), name="Assistant Flow", data=None, user_id=user_id)
+        session = _session_mock()
+        session.get = AsyncMock(side_effect=[SimpleNamespace(is_superuser=True), created_flow])
+        with (
+            patch(
+                "lfx.services.deps.get_settings_service",
+                return_value=SimpleNamespace(settings=SimpleNamespace(custom_component_admin_only=True)),
+            ),
+            patch(f"{RUNNER_MODULE}._new_flow", new_callable=AsyncMock, return_value=created_flow) as new_flow,
+            patch(f"{RUNNER_MODULE}._save_flow_to_fs", new_callable=AsyncMock),
+            patch(
+                f"{RUNNER_MODULE}.get_or_create_default_folder",
+                new_callable=AsyncMock,
+                return_value=SimpleNamespace(id=uuid4()),
+            ),
+            patch(f"{RUNNER_MODULE}.get_storage_service", MagicMock()),
+            patch(
+                f"{RUNNER_MODULE}._resolve_assistant_context",
+                new_callable=AsyncMock,
+                return_value=_context_stub(),
+            ),
+            patch(
+                f"{RUNNER_MODULE}.execute_flow_with_validation_streaming",
+                side_effect=_stream_of(EVENTS_WITH_FLOW),
+            ),
+        ):
+            result = await run_assistant_and_persist(session=session, user_id=user_id, instruction="Build a component")
+
+        new_flow.assert_awaited_once()
+        assert result["flow_id"] == str(created_flow.id)
+        assert result["flow_changed"] is True
+
     @pytest.mark.asyncio
     async def test_should_create_a_new_flow_when_no_flow_id_is_given(self):
         from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
 
         user_id = uuid4()
-        created_flow = SimpleNamespace(id=uuid4(), name="Assistant Flow", data=None, user_id=user_id)
-        session = AsyncMock()
+        created_flow = SimpleNamespace(
+            id=uuid4(), name="Assistant Flow", data=None, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
         session.get = AsyncMock(return_value=created_flow)
         with (
             patch(f"{RUNNER_MODULE}._new_flow", new_callable=AsyncMock, return_value=created_flow) as new_flow,
@@ -131,8 +211,17 @@ class TestRunAssistantAndPersist:
         from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
 
         user_id = uuid4()
-        flow = SimpleNamespace(id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, user_id=user_id)
-        session = AsyncMock()
+        previous_updated_at = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        flow = SimpleNamespace(
+            id=uuid4(),
+            name="My Flow",
+            data={"nodes": [], "edges": []},
+            version_token=None,
+            user_id=user_id,
+            updated_at=previous_updated_at,
+        )
+        session = _session_mock()
+        session.add = MagicMock()
         session.get = AsyncMock(return_value=flow)
         with (
             patch(
@@ -155,6 +244,8 @@ class TestRunAssistantAndPersist:
             )
 
         assert flow.data == NEW_FLOW_DATA
+        assert flow.updated_at > previous_updated_at
+        assert flow.updated_at.tzinfo is timezone.utc
         session.commit.assert_awaited()
         assert result["flow_changed"] is True
         assert result["result"] == "Built a simple chat flow."
@@ -168,10 +259,11 @@ class TestRunAssistantAndPersist:
             id=uuid4(),
             name="Locked Flow",
             data={"nodes": [], "edges": []},
+            version_token=None,
             user_id=user_id,
             locked=True,
         )
-        session = AsyncMock()
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         with (
@@ -198,10 +290,11 @@ class TestRunAssistantAndPersist:
             id=uuid4(),
             name="Unlocked Flow",
             data={"nodes": [], "edges": []},
+            version_token=None,
             user_id=user_id,
             locked=False,
         )
-        session = AsyncMock()
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         async def acquire_lock(*_args, **_kwargs):
@@ -242,8 +335,8 @@ class TestRunAssistantAndPersist:
 
         user_id = uuid4()
         original_data = {"nodes": [], "edges": []}
-        flow = SimpleNamespace(id=uuid4(), name="My Flow", data=original_data, user_id=user_id)
-        session = AsyncMock()
+        flow = SimpleNamespace(id=uuid4(), name="My Flow", data=original_data, version_token=None, user_id=user_id)
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
         with (
             patch(
@@ -273,8 +366,10 @@ class TestRunAssistantAndPersist:
         from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
 
         user_id = uuid4()
-        flow = SimpleNamespace(id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, user_id=user_id)
-        session = AsyncMock()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
         with (
             patch(
@@ -307,9 +402,13 @@ class TestRunAssistantAndPersist:
         user_id = uuid4()
         existing_node = {"id": "Prompt-xyz", "data": {"id": "Prompt-xyz", "type": "Prompt Template"}}
         flow = SimpleNamespace(
-            id=uuid4(), name="My Flow", data={"nodes": [existing_node], "edges": []}, user_id=user_id
+            id=uuid4(),
+            name="My Flow",
+            data={"nodes": [existing_node], "edges": []},
+            version_token=None,
+            user_id=user_id,
         )
-        session = AsyncMock()
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
         with (
             patch(
@@ -339,8 +438,8 @@ class TestRunAssistantAndPersist:
         from fastapi import HTTPException
         from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
 
-        flow = SimpleNamespace(id=uuid4(), name="Not yours", data=None, user_id=uuid4())
-        session = AsyncMock()
+        flow = SimpleNamespace(id=uuid4(), name="Not yours", data=None, version_token=None, user_id=uuid4())
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         with pytest.raises(HTTPException) as exc_info:
@@ -361,8 +460,10 @@ class TestRunAssistantAndPersist:
         from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
 
         user_id = uuid4()
-        flow = SimpleNamespace(id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, user_id=user_id)
-        session = AsyncMock()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         captured_kwargs: dict = {}
@@ -385,6 +486,101 @@ class TestRunAssistantAndPersist:
             f"headless runner must request immediate edit apply; got {captured_kwargs!r}"
         )
 
+    @pytest.mark.asyncio
+    async def test_should_reject_catalog_blocked_canvas_changes_before_persisting(self):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        user_id = uuid4()
+        original_data = {"nodes": [], "edges": []}
+        flow = SimpleNamespace(id=uuid4(), name="My Flow", data=original_data, version_token=None, user_id=user_id)
+        session = _session_mock()
+        session.get = AsyncMock(return_value=flow)
+        blocked_data = {
+            "nodes": [{"id": "Blocked-1", "data": {"id": "Blocked-1", "type": "BlockedComponent"}}],
+            "edges": [],
+        }
+        blocked_events = [
+            {"event": "flow_update", "action": "set_flow", "flow": {"name": "Blocked", "data": blocked_data}},
+            {"event": "complete", "data": {"result": "Built it."}},
+        ]
+        service = SimpleNamespace(snapshot=CatalogPolicySnapshot(blocked_component_keys={"BlockedComponent"}))
+
+        with (
+            patch(f"{RUNNER_MODULE}._resolve_assistant_context", new_callable=AsyncMock, return_value=_context_stub()),
+            patch(
+                f"{RUNNER_MODULE}.execute_flow_with_validation_streaming",
+                side_effect=_stream_of(blocked_events),
+            ),
+            patch(f"{RUNNER_MODULE}.get_catalog_policy_service", return_value=service),
+            patch(f"{RUNNER_MODULE}._save_flow_to_fs", new_callable=AsyncMock) as save_flow,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await run_assistant_and_persist(
+                session=session,
+                user_id=user_id,
+                instruction="Add the blocked component",
+                flow_id=str(flow.id),
+            )
+
+        assert exc_info.value.status_code == 400
+        assert "BlockedComponent" in exc_info.value.detail
+        assert flow.data is original_data
+        session.add.assert_not_called()
+        # Exactly one commit: the pre-run transaction release (#14445). The
+        # blocked write itself must not be committed.
+        assert session.commit.await_count == 1
+        save_flow.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_delete_provisional_flow_when_catalog_rejects_new_canvas(self):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        user_id = uuid4()
+        created_flow = SimpleNamespace(
+            id=uuid4(), name="Assistant Flow", data=None, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
+        session.get = AsyncMock(return_value=created_flow)
+        blocked_data = {
+            "nodes": [{"id": "Blocked-1", "data": {"id": "Blocked-1", "type": "BlockedComponent"}}],
+            "edges": [],
+        }
+        blocked_events = [
+            {"event": "flow_update", "action": "set_flow", "flow": {"name": "Blocked", "data": blocked_data}},
+            {"event": "complete", "data": {"result": "Built it."}},
+        ]
+        policy_service = SimpleNamespace(snapshot=CatalogPolicySnapshot(blocked_component_keys={"BlockedComponent"}))
+
+        with (
+            patch(f"{RUNNER_MODULE}._new_flow", new_callable=AsyncMock, return_value=created_flow),
+            patch(
+                f"{RUNNER_MODULE}.get_or_create_default_folder",
+                new_callable=AsyncMock,
+                return_value=SimpleNamespace(id=uuid4()),
+            ),
+            patch(f"{RUNNER_MODULE}.get_storage_service", MagicMock()),
+            patch(f"{RUNNER_MODULE}._resolve_assistant_context", new_callable=AsyncMock, return_value=_context_stub()),
+            patch(
+                f"{RUNNER_MODULE}.execute_flow_with_validation_streaming",
+                side_effect=_stream_of(blocked_events),
+            ),
+            patch(f"{RUNNER_MODULE}.get_catalog_policy_service", return_value=policy_service),
+            patch(f"{RUNNER_MODULE}._save_flow_to_fs", new_callable=AsyncMock) as save_flow,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await run_assistant_and_persist(
+                session=session,
+                user_id=user_id,
+                instruction="Build a blocked flow",
+            )
+
+        assert exc_info.value.status_code == 400
+        session.delete.assert_awaited_once_with(created_flow)
+        # Three commits: the provisional-flow create, the pre-run transaction
+        # release (#14445), and the delete that cleans the provisional row up.
+        assert session.commit.await_count == 3
+        save_flow.assert_not_awaited()
+
 
 class TestRunAssistantReleasesTransactionBeforeRun:
     """Issue #14445: the caller's DB transaction must not span the assistant run.
@@ -400,8 +596,10 @@ class TestRunAssistantReleasesTransactionBeforeRun:
         from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
 
         user_id = uuid4()
-        flow = SimpleNamespace(id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, user_id=user_id)
-        session = AsyncMock()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         commits_when_stream_created: list[int] = []
@@ -434,6 +632,234 @@ class TestRunAssistantReleasesTransactionBeforeRun:
         assert session.commit.await_count == 2
         session.refresh.assert_awaited_once_with(flow, with_for_update=True)
         assert result["flow_changed"] is True
+
+
+class TestRunAssistantProgressForwarding:
+    """run_assistant is a black box for external callers — forward progress.
+
+    Each ``progress`` SSE event must reach the MCP caller as a progress/log
+    notification, and any forwarding failure must be swallowed so it can
+    never break the run (stdio clients without progress support included).
+    """
+
+    PROGRESS_EVENTS = [
+        {"event": "progress", "step": "analyzing", "message": "Analyzing your request"},
+        {"event": "progress", "step": "generating_flow"},
+        {"event": "complete", "data": {"result": "Done."}},
+    ]
+
+    @pytest.mark.asyncio
+    async def test_should_forward_each_progress_event_to_the_callback(self):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        user_id = uuid4()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
+        session.get = AsyncMock(return_value=flow)
+        received: list[dict] = []
+
+        async def on_progress(event: dict) -> None:
+            received.append(event)
+
+        with (
+            patch(f"{RUNNER_MODULE}._resolve_assistant_context", new_callable=AsyncMock, return_value=_context_stub()),
+            patch(
+                f"{RUNNER_MODULE}.execute_flow_with_validation_streaming",
+                side_effect=_stream_of(self.PROGRESS_EVENTS),
+            ),
+        ):
+            result = await run_assistant_and_persist(
+                session=session,
+                user_id=user_id,
+                instruction="Build something",
+                flow_id=str(flow.id),
+                on_progress=on_progress,
+            )
+
+        assert [e["step"] for e in received] == ["analyzing", "generating_flow"]
+        assert result["result"] == "Done."
+
+    @pytest.mark.asyncio
+    async def test_should_swallow_callback_failures_and_finish_the_run(self):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        user_id = uuid4()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
+        session.get = AsyncMock(return_value=flow)
+
+        async def broken_callback(_event: dict) -> None:
+            msg = "notification channel is gone"
+            raise RuntimeError(msg)
+
+        with (
+            patch(f"{RUNNER_MODULE}._resolve_assistant_context", new_callable=AsyncMock, return_value=_context_stub()),
+            patch(
+                f"{RUNNER_MODULE}.execute_flow_with_validation_streaming",
+                side_effect=_stream_of(self.PROGRESS_EVENTS),
+            ),
+        ):
+            result = await run_assistant_and_persist(
+                session=session,
+                user_id=user_id,
+                instruction="Build something",
+                flow_id=str(flow.id),
+                on_progress=broken_callback,
+            )
+
+        assert result["result"] == "Done."
+
+    @pytest.mark.asyncio
+    async def test_should_run_unchanged_without_a_progress_callback(self):
+        from langflow.agentic.utils.assistant_runner import run_assistant_and_persist
+
+        user_id = uuid4()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
+        session.get = AsyncMock(return_value=flow)
+        with (
+            patch(f"{RUNNER_MODULE}._resolve_assistant_context", new_callable=AsyncMock, return_value=_context_stub()),
+            patch(
+                f"{RUNNER_MODULE}.execute_flow_with_validation_streaming",
+                side_effect=_stream_of(self.PROGRESS_EVENTS),
+            ),
+        ):
+            result = await run_assistant_and_persist(
+                session=session,
+                user_id=user_id,
+                instruction="Build something",
+                flow_id=str(flow.id),
+            )
+
+        assert result["result"] == "Done."
+
+
+class TestRunAssistantToolContextBridge:
+    """The MCP tool must translate progress events into ctx notifications.
+
+    Progress is sent via session.send_progress_notification WITH
+    related_request_id — ctx.report_progress omits it and the stateless
+    streamable-http transport then drops the notification (observed live,
+    2026-07-08, on /api/v1/agentic/mcp: logs arrived, progress did not).
+    """
+
+    def _ctx_stub(self, progress_token: str | None = "prog-1") -> SimpleNamespace:  # noqa: S107 — MCP token, not a secret
+        session = SimpleNamespace(send_progress_notification=AsyncMock())
+        request_context = SimpleNamespace(
+            meta=SimpleNamespace(progressToken=progress_token) if progress_token else None,
+            session=session,
+        )
+        return SimpleNamespace(request_context=request_context, request_id="req-1", info=AsyncMock())
+
+    @pytest.mark.asyncio
+    async def test_should_emit_mcp_progress_and_log_for_each_event(self):
+        from langflow.agentic.mcp.server import _make_progress_forwarder
+
+        ctx = self._ctx_stub()
+        forward = _make_progress_forwarder(ctx)
+        assert forward is not None
+
+        await forward({"event": "progress", "step": "analyzing", "message": "Analyzing your request"})
+        await forward({"event": "progress", "step": "generating_flow"})
+
+        send = ctx.request_context.session.send_progress_notification
+        assert send.await_count == 2
+        first_call = send.await_args_list[0].kwargs
+        assert first_call["progress"] == 1.0
+        assert first_call["message"] == "Analyzing your request"
+        assert first_call["progress_token"] == "prog-1"  # noqa: S105 — MCP token, not a secret
+        assert first_call["related_request_id"] == "req-1"
+        second_call = send.await_args_list[1].kwargs
+        assert second_call["progress"] == 2.0
+        assert second_call["message"] == "generating_flow"
+        assert ctx.info.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_should_only_log_when_the_caller_sent_no_progress_token(self):
+        from langflow.agentic.mcp.server import _make_progress_forwarder
+
+        ctx = self._ctx_stub(progress_token=None)
+        forward = _make_progress_forwarder(ctx)
+
+        await forward({"event": "progress", "step": "analyzing"})
+
+        ctx.request_context.session.send_progress_notification.assert_not_awaited()
+        assert ctx.info.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_should_return_none_without_a_context(self):
+        from langflow.agentic.mcp.server import _make_progress_forwarder
+
+        assert _make_progress_forwarder(None) is None
+
+    @pytest.mark.asyncio
+    async def test_should_swallow_context_notification_failures(self):
+        from langflow.agentic.mcp.server import _make_progress_forwarder
+
+        ctx = self._ctx_stub()
+        ctx.request_context.session.send_progress_notification.side_effect = RuntimeError("client went away")
+        forward = _make_progress_forwarder(ctx)
+
+        await forward({"event": "progress", "step": "analyzing"})
+
+    @pytest.mark.asyncio
+    async def test_should_pass_a_forwarder_into_the_runner_when_ctx_is_present(self):
+        from langflow.agentic.mcp import server as mcp_server
+
+        captured_kwargs: dict = {}
+
+        async def capture(**kwargs):
+            captured_kwargs.update(kwargs)
+            return {"flow_id": "x", "link": "/flow/x", "result": "ok", "flow_changed": False}
+
+        session_ctx = AsyncMock()
+        session_ctx.__aenter__ = AsyncMock(return_value=AsyncMock())
+        session_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch.object(mcp_server, "_ensure_services", new_callable=AsyncMock),
+            patch.object(mcp_server, "session_scope", return_value=session_ctx),
+            patch.object(mcp_server, "run_assistant_and_persist", side_effect=capture),
+            patch.dict("os.environ", {AGENTIC_USER_ID_ENV_VAR: str(uuid4())}),
+        ):
+            await mcp_server.run_assistant(
+                instruction="Build a chat flow",
+                ctx=self._ctx_stub(),
+            )
+
+        assert callable(captured_kwargs.get("on_progress")), "ctx must be bridged into on_progress"
+
+        await captured_kwargs["on_progress"]({"event": "progress", "step": "analyzing"})
+
+    @pytest.mark.asyncio
+    async def test_should_pass_no_forwarder_when_ctx_is_absent(self):
+        from langflow.agentic.mcp import server as mcp_server
+
+        captured_kwargs: dict = {}
+
+        async def capture(**kwargs):
+            captured_kwargs.update(kwargs)
+            return {"flow_id": "x", "link": "/flow/x", "result": "ok", "flow_changed": False}
+
+        session_ctx = AsyncMock()
+        session_ctx.__aenter__ = AsyncMock(return_value=AsyncMock())
+        session_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch.object(mcp_server, "_ensure_services", new_callable=AsyncMock),
+            patch.object(mcp_server, "session_scope", return_value=session_ctx),
+            patch.object(mcp_server, "run_assistant_and_persist", side_effect=capture),
+            patch.dict("os.environ", {AGENTIC_USER_ID_ENV_VAR: str(uuid4())}),
+        ):
+            await mcp_server.run_assistant(instruction="Build a chat flow")
+
+        assert captured_kwargs.get("on_progress") is None
 
 
 class TestRunAssistantAppliesProposedFieldEdits:
@@ -490,9 +916,13 @@ class TestRunAssistantAppliesProposedFieldEdits:
 
         user_id = uuid4()
         flow = SimpleNamespace(
-            id=uuid4(), name="My Flow", data=self._agent_data("You are an Intugle Flow Agent."), user_id=user_id
+            id=uuid4(),
+            name="My Flow",
+            data=self._agent_data("You are an Intugle Flow Agent."),
+            version_token=None,
+            user_id=user_id,
         )
-        session = AsyncMock()
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         # The working flow snapshot still holds the OLD prompt — the proposal was
@@ -531,9 +961,13 @@ class TestRunAssistantAppliesProposedFieldEdits:
 
         user_id = uuid4()
         flow = SimpleNamespace(
-            id=uuid4(), name="My Flow", data=self._agent_data("You are an Intugle Flow Agent."), user_id=user_id
+            id=uuid4(),
+            name="My Flow",
+            data=self._agent_data("You are an Intugle Flow Agent."),
+            version_token=None,
+            user_id=user_id,
         )
-        session = AsyncMock()
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         with (
@@ -588,9 +1022,10 @@ class TestRunAssistantPersistsAuthoritativeWorkingFlow:
             id=uuid4(),
             name="My Flow",
             data={"nodes": [{"id": "Agent-1"}, {"id": "Old-1"}], "edges": []},
+            version_token=None,
             user_id=user_id,
         )
-        session = AsyncMock()
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         events = [
@@ -623,12 +1058,65 @@ class TestRunAssistantPersistsAuthoritativeWorkingFlow:
         assert agent["data"]["node"]["template"]["system_prompt"]["value"] == "baker"
 
     @pytest.mark.asyncio
+    async def test_should_persist_empty_working_flow_after_removing_last_blocked_component(self):
+        from langflow.agentic.utils import assistant_runner
+
+        user_id = uuid4()
+        blocked_node = {
+            "id": "Blocked-1",
+            "data": {"id": "Blocked-1", "type": "BlockedComponent"},
+        }
+        flow = SimpleNamespace(
+            id=uuid4(),
+            name="My Flow",
+            data={"nodes": [blocked_node], "edges": []},
+            version_token=None,
+            user_id=user_id,
+        )
+        session = _session_mock()
+        session.get = AsyncMock(return_value=flow)
+        events = [
+            {"event": "flow_update", "action": "remove_component", "component_id": "Blocked-1"},
+            {"event": "complete", "data": {"result": "Removed the blocked component."}},
+        ]
+        policy_service = SimpleNamespace(snapshot=CatalogPolicySnapshot(blocked_component_keys={"BlockedComponent"}))
+
+        with (
+            patch.object(
+                assistant_runner, "_resolve_assistant_context", new_callable=AsyncMock, return_value=_context_stub()
+            ),
+            patch.object(assistant_runner, "execute_flow_with_validation_streaming", side_effect=_stream_of(events)),
+            patch.object(
+                assistant_runner,
+                "get_working_flow",
+                return_value={"data": {"nodes": [], "edges": []}},
+            ),
+            patch.object(assistant_runner, "get_catalog_policy_service", return_value=policy_service),
+            patch.object(assistant_runner, "_save_flow_to_fs", new_callable=AsyncMock),
+            patch.object(assistant_runner, "get_storage_service", MagicMock()),
+        ):
+            result = await assistant_runner.run_assistant_and_persist(
+                session=session,
+                user_id=user_id,
+                instruction="remove the blocked component",
+                flow_id=str(flow.id),
+            )
+
+        assert result["flow_changed"] is True
+        assert flow.data == {"nodes": [], "edges": []}
+        # Two commits: the pre-run transaction release (#14445) and the
+        # persistence write after the FOR UPDATE re-read.
+        assert session.commit.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_should_fall_back_to_event_replay_when_working_flow_is_empty(self):
         from langflow.agentic.utils import assistant_runner
 
         user_id = uuid4()
-        flow = SimpleNamespace(id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, user_id=user_id)
-        session = AsyncMock()
+        flow = SimpleNamespace(
+            id=uuid4(), name="My Flow", data={"nodes": [], "edges": []}, version_token=None, user_id=user_id
+        )
+        session = _session_mock()
         session.get = AsyncMock(return_value=flow)
 
         node = {"id": "ChatInput-x", "data": {"id": "ChatInput-x", "type": "ChatInput"}}

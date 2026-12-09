@@ -1,6 +1,8 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import ModelSelection from "../components/ModelSelection";
+import ModelSelection, {
+  hasProviderOwnedEmptyState,
+} from "../components/ModelSelection";
 import { Model } from "../components/types";
 
 // Mock ForwardedIconComponent
@@ -22,11 +24,19 @@ const mockEnabledModels = {
     },
   },
 };
+const mockRefetchEnabledModels = jest.fn();
 
 jest.mock("@/controllers/API/queries/models/use-get-enabled-models", () => ({
   useGetEnabledModels: jest.fn(() => ({
     data: mockEnabledModels,
     isLoading: false,
+    isSuccess: true,
+    isFetching: false,
+    isFetchedAfterMount: true,
+    fetchStatus: "idle",
+    isError: false,
+    error: null,
+    refetch: mockRefetchEnabledModels,
   })),
 }));
 
@@ -48,6 +58,22 @@ const mockEmbeddingModels: Model[] = [
 
 const allModels = [...mockLLMModels, ...mockEmbeddingModels];
 
+describe("hasProviderOwnedEmptyState", () => {
+  it.each(["Azure AI Foundry", "ollama", "OLLAMA"])(
+    "returns true for %s",
+    (providerName) => {
+      expect(hasProviderOwnedEmptyState(providerName)).toBe(true);
+    },
+  );
+
+  it.each(["Anthropic", "", undefined])(
+    "returns false for %s",
+    (providerName) => {
+      expect(hasProviderOwnedEmptyState(providerName)).toBe(false);
+    },
+  );
+});
+
 describe("ModelSelection", () => {
   const defaultProps = {
     availableModels: allModels,
@@ -68,10 +94,33 @@ describe("ModelSelection", () => {
     useGetEnabledModels.mockReturnValue({
       data: mockEnabledModels,
       isLoading: false,
+      isSuccess: true,
+      isFetching: false,
+      isFetchedAfterMount: true,
+      fetchStatus: "idle",
+      isError: false,
+      error: null,
+      refetch: mockRefetchEnabledModels,
     });
   });
 
   describe("Rendering", () => {
+    it("loads model state with configuration authorization", () => {
+      render(
+        <ModelSelection
+          {...defaultProps}
+          flowId="flow-one"
+          projectId="project-one"
+        />,
+      );
+
+      expect(useGetEnabledModels).toHaveBeenCalledWith({
+        flowId: "flow-one",
+        projectId: "project-one",
+        purpose: "configure",
+      });
+    });
+
     it("should render the component container", () => {
       render(<ModelSelection {...defaultProps} />);
 
@@ -114,6 +163,70 @@ describe("ModelSelection", () => {
       expect(
         screen.getByTestId("embeddings-models-section"),
       ).toBeInTheDocument();
+    });
+  });
+
+  describe("Collapsible model sections", () => {
+    it("should expand both model sections by default", () => {
+      render(<ModelSelection {...defaultProps} />);
+
+      expect(screen.getByTestId("llm-models-section")).toHaveAttribute("open");
+      expect(screen.getByTestId("embeddings-models-section")).toHaveAttribute(
+        "open",
+      );
+      expect(screen.getByText("gpt-4")).toBeVisible();
+      expect(screen.getByText("embed-large")).toBeVisible();
+    });
+
+    it("should collapse language models independently of embedding models", async () => {
+      const user = userEvent.setup();
+      render(<ModelSelection {...defaultProps} />);
+
+      await user.click(screen.getByTestId("llm-models-summary"));
+
+      expect(screen.getByTestId("llm-models-section")).not.toHaveAttribute(
+        "open",
+      );
+      expect(screen.getByText("gpt-4")).not.toBeVisible();
+      expect(screen.getByTestId("embeddings-models-section")).toHaveAttribute(
+        "open",
+      );
+      expect(screen.getByText("embed-large")).toBeVisible();
+    });
+
+    it("should preserve the search and enabled model when a section reopens", async () => {
+      const user = userEvent.setup();
+      const onModelToggle = jest.fn();
+      render(
+        <ModelSelection {...defaultProps} onModelToggle={onModelToggle} />,
+      );
+      await user.type(screen.getByTestId("model-search-input"), "gpt-4");
+      await user.click(screen.getByTestId("llm-models-summary"));
+
+      await user.click(screen.getByTestId("llm-models-summary"));
+
+      expect(screen.getByTestId("model-search-input")).toHaveValue("gpt-4");
+      expect(screen.getByTestId("llm-toggle-gpt-4")).toBeVisible();
+      expect(screen.getByTestId("llm-toggle-gpt-4")).toBeChecked();
+      expect(onModelToggle).not.toHaveBeenCalled();
+      await user.click(screen.getByTestId("llm-toggle-gpt-4"));
+      expect(onModelToggle).toHaveBeenCalledWith("gpt-4", false, "llm");
+    });
+
+    it("should reopen model sections when the provider changes", async () => {
+      const user = userEvent.setup();
+      const { rerender } = render(<ModelSelection {...defaultProps} />);
+      await user.click(screen.getByTestId("llm-models-summary"));
+      await user.click(screen.getByTestId("embeddings-models-summary"));
+
+      rerender(<ModelSelection {...defaultProps} providerName="Anthropic" />);
+
+      expect(screen.getByTestId("llm-models-section")).toHaveAttribute("open");
+      expect(screen.getByTestId("embeddings-models-section")).toHaveAttribute(
+        "open",
+      );
+      expect(screen.getByText("gpt-4")).toBeVisible();
+      expect(screen.getByText("embed-large")).toBeVisible();
     });
   });
 
@@ -184,6 +297,82 @@ describe("ModelSelection", () => {
         "embeddings",
       );
       expect(onParentClick).not.toHaveBeenCalled();
+    });
+
+    it("hides model rows and toggles while enabled-model status is refetching", () => {
+      useGetEnabledModels.mockReturnValue({
+        data: mockEnabledModels,
+        isLoading: false,
+        isSuccess: true,
+        isFetching: true,
+        isFetchedAfterMount: false,
+        fetchStatus: "fetching",
+      });
+
+      render(<ModelSelection {...defaultProps} />);
+
+      expect(screen.queryByText("gpt-4")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("llm-toggle-gpt-4")).not.toBeInTheDocument();
+    });
+
+    it("hides stale model rows after enabled-model status fails", () => {
+      useGetEnabledModels.mockReturnValue({
+        data: mockEnabledModels,
+        isLoading: false,
+        isSuccess: false,
+        isFetching: false,
+        isFetchedAfterMount: true,
+        fetchStatus: "idle",
+      });
+
+      render(<ModelSelection {...defaultProps} />);
+
+      expect(screen.queryByText("gpt-4")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("llm-toggle-gpt-4")).not.toBeInTheDocument();
+    });
+
+    it("announces a paused policy refresh without exposing cached model controls", () => {
+      useGetEnabledModels.mockReturnValue({
+        data: mockEnabledModels,
+        isLoading: false,
+        isSuccess: true,
+        isFetching: false,
+        isFetchedAfterMount: true,
+        fetchStatus: "paused",
+        isError: false,
+        error: null,
+        refetch: mockRefetchEnabledModels,
+      });
+
+      render(<ModelSelection {...defaultProps} />);
+
+      expect(screen.getByRole("status")).toHaveTextContent("Loading models");
+      expect(screen.queryByText("gpt-4")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("llm-toggle-gpt-4")).not.toBeInTheDocument();
+    });
+
+    it("announces policy errors and retries without exposing cached model controls", async () => {
+      const user = userEvent.setup();
+      useGetEnabledModels.mockReturnValue({
+        data: mockEnabledModels,
+        isLoading: false,
+        isSuccess: false,
+        isFetching: false,
+        isFetchedAfterMount: true,
+        fetchStatus: "idle",
+        isError: true,
+        error: new Error("policy unavailable"),
+        refetch: mockRefetchEnabledModels,
+      });
+
+      render(<ModelSelection {...defaultProps} />);
+
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "An unexpected error occurred",
+      );
+      expect(screen.queryByText("gpt-4")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      expect(mockRefetchEnabledModels).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -326,6 +515,10 @@ describe("ModelSelection", () => {
           },
         },
         isLoading: false,
+        isSuccess: true,
+        isFetching: false,
+        isFetchedAfterMount: true,
+        fetchStatus: "idle",
       });
     });
 
@@ -370,6 +563,42 @@ describe("ModelSelection", () => {
         true,
         "embeddings",
       );
+    });
+
+    it("does not expose saved or addable deployments before enabled-model status settles", () => {
+      useGetEnabledModels.mockReturnValue({
+        data: {
+          enabled_models: {
+            "Azure AI Foundry": { "saved-deployment": true },
+          },
+        },
+        isLoading: false,
+        isSuccess: true,
+        isFetching: true,
+        isFetchedAfterMount: false,
+        fetchStatus: "fetching",
+      });
+
+      render(
+        <ModelSelection
+          {...defaultProps}
+          providerName="Azure AI Foundry"
+          availableModels={foundryModels}
+        />,
+      );
+
+      expect(screen.queryByText("gpt-4o")).not.toBeInTheDocument();
+      expect(screen.queryByText("saved-deployment")).not.toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("Loading models");
+      expect(
+        screen.queryByTestId("model-search-input"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("add-custom-llm-deployment-button"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("add-custom-embeddings-deployment-button"),
+      ).not.toBeInTheDocument();
     });
 
     it("offers only the missing type when a deployment name exists as an LLM", async () => {
@@ -430,6 +659,10 @@ describe("ModelSelection", () => {
           },
         },
         isLoading: false,
+        isSuccess: true,
+        isFetching: false,
+        isFetchedAfterMount: true,
+        fetchStatus: "idle",
       });
 
       render(
@@ -469,6 +702,10 @@ describe("ModelSelection", () => {
           },
         },
         isLoading: false,
+        isSuccess: true,
+        isFetching: false,
+        isFetchedAfterMount: true,
+        fetchStatus: "idle",
       });
 
       render(
@@ -508,6 +745,28 @@ describe("ModelSelection", () => {
         metadata: { model_type: "llm", icon: "Bot", deprecated: true },
       },
     ];
+
+    it("should keep the model section expanded when deprecated models are toggled", async () => {
+      const user = userEvent.setup();
+      render(
+        <ModelSelection
+          {...defaultProps}
+          availableModels={withDeprecated}
+          modelType="llm"
+        />,
+      );
+
+      await user.click(screen.getByTestId("llm-deprecated-summary"));
+
+      expect(screen.getByTestId("llm-models-section")).toHaveAttribute("open");
+      expect(screen.getByTestId("llm-deprecated-disclosure")).toHaveAttribute(
+        "open",
+      );
+      expect(screen.getByText("gpt-old")).toBeVisible();
+      await user.click(screen.getByTestId("llm-deprecated-summary"));
+      expect(screen.getByTestId("llm-models-section")).toHaveAttribute("open");
+      expect(screen.getByText("gpt-old")).not.toBeVisible();
+    });
 
     it("should not render deprecated rows by default", () => {
       render(

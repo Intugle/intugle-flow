@@ -44,6 +44,13 @@ MIGRATION_TABLE = REPO_ROOT / "src" / "lfx" / "src" / "lfx" / "extension" / "mig
 # Release this consolidation ships in -- stamped on every migration entry.
 MIGRATION_RELEASE = "1.11.0"
 
+# Providers that were born in lfx-bundles: there is no ``lfx.components`` source
+# to move or shim, and their migration rows were written by hand at the release
+# that introduced them (one ``bare_class_name`` row per component).  They stay in
+# ``PROVIDER_DEPS`` so re-running the script keeps their extras managed, but the
+# move + migration-discovery steps are skipped for them.
+PRE_CONSOLIDATED_PROVIDERS: frozenset[str] = frozenset({"figranium", "mrscraper"})
+
 # Shared spec for providers whose components go through langchain_community
 # wrappers (the wrapper itself; whatever SDK the wrapper lazy-imports at
 # runtime is listed per provider alongside it).
@@ -59,17 +66,22 @@ _LC_COMMUNITY = "langchain-community>=0.4.1,<1.0.0"
 PROVIDER_DEPS: dict[str, list[str]] = {
     # --- tranche 1: search/tools ---
     "tavily": [],  # talks to the Tavily API via httpx (an lfx core dep)
+    "plivo": [],  # talks to the Plivo REST API via httpx (an lfx core dep)
     # "exa" graduated to the standalone lfx-exa bundle (src/bundles/exa) when
     # the component moved off the deprecated metaphor-python SDK onto exa-py.
     "wikipedia": ["wikipedia==1.4.0", _LC_COMMUNITY],
     "yahoosearch": ["yfinance==0.2.50"],
     "wolframalpha": ["wolframalpha==5.1.3", _LC_COMMUNITY],
     # --- tranche 2: vector stores ---
-    "chroma": ["chromadb>=1.0.0,<2.0.0", "langchain-chroma~=0.2.6", _LC_COMMUNITY],
+    "chroma": [],  # Retired SDK, retained component compatibility alias.
     "clickhouse": ["clickhouse-connect==0.7.19", _LC_COMMUNITY],
     "couchbase": ["couchbase>=4.2.1", _LC_COMMUNITY],
     "milvus": ["langchain-milvus~=0.3.2"],
-    "mongodb": ["pymongo>=4.10.1", "langchain-mongodb>=0.11.0"],
+    "mongodb": [
+        "pymongo>=4.18.3,<5.0.0; python_version < '3.11'",
+        "pymongo>=4.20.2,<5.0.0; python_version >= '3.11'",
+        "langchain-mongodb>=0.11.0",
+    ],
     "pgvector": ["pgvector>=0.4.2", _LC_COMMUNITY],
     # Marker preserved from langflow-base: no py3.14 wheel yet; on 3.14 the
     # component degrades exactly as it does in today's published images.
@@ -81,19 +93,21 @@ PROVIDER_DEPS: dict[str, list[str]] = {
     # --- tranche 2: model providers ---
     "groq": ["langchain-groq~=1.1.1"],
     "mistral": ["langchain-mistralai~=1.1.1"],
-    "ollama": ["langchain-ollama~=0.3.10"],
+    # "ollama" graduated to the standalone lfx-ollama bundle so it is
+    # available in every default Langflow install.
     "perplexity": ["langchain-perplexity>=1.0.0,<2.0.0"],
     "sambanova": ["langchain-sambanova~=1.0.0"],
     # --- tranche 2: tools / memory / data ---
-    "apify": ["apify-client>=1.8.1", _LC_COMMUNITY],
+    "apify": ["apify-client>=1.8.1"],
     "assemblyai": ["assemblyai>=0.33.0,<1.0.0"],
     "confluence": ["atlassian-python-api==3.41.16", _LC_COMMUNITY],
     "firecrawl": ["firecrawl-py>=1.0.16,<2.0.0"],
-    "git": ["GitPython>=3.1.50", _LC_COMMUNITY],
+    "git": ["GitPython>=3.2.1", _LC_COMMUNITY],
     "glean": [],  # httpx + pydantic only (lfx core)
     "icosacomputing": ["requests>=2.32.0"],
-    "mem0": ["mem0ai>=2.0.2,<3.0.0"],
-    "needle": ["needle-python>=0.4.0", _LC_COMMUNITY],
+    "mem0": ["mem0ai>=2.0.18,<3.0.0"],
+    "mrscraper": ["mrscraper-sdk>=0.6.0,<0.7.0"],
+    "needle": ["needle-python>=0.4.0"],
     "scrapegraph": ["scrapegraph-py>=1.12.0"],
     "serpapi": ["google-search-results>=2.4.1,<3.0.0", _LC_COMMUNITY],
     "unstructured": ["langchain-unstructured~=1.0.0"],
@@ -103,14 +117,15 @@ PROVIDER_DEPS: dict[str, list[str]] = {
     # All ride the langchain-openai wrapper; the openai SDK is declared only
     # where a component imports it directly (otherwise wrapper-transitive).
     "aiml": ["langchain-openai>=1.1.6", "openai>=1.68.2,<3.0.0"],
-    "azure": ["langchain-openai>=1.1.6"],
+    # "azure" graduated to the standalone lfx-azure bundle so Azure AI
+    # Foundry is available in every default Langflow install.
     "cometapi": ["langchain-openai>=1.1.6", "requests>=2.32.0"],
     "deepseek": ["langchain-openai>=1.1.6", "openai>=1.68.2,<3.0.0", "requests>=2.32.0"],
     # NOTE: the component drives LiteLLM-served endpoints through the OpenAI
     # client; it does not import the `litellm` package (langflow-base's
     # litellm extra serves other consumers and stays put).
     "litellm": ["langchain-openai>=1.1.6", "openai>=1.68.2,<3.0.0"],
-    "lmstudio": ["langchain-openai>=1.1.6", "openai>=1.68.2,<3.0.0", "langchain-nvidia-ai-endpoints~=1.0.0"],
+    "lmstudio": ["langchain-openai>=1.1.6", "openai>=1.68.2,<3.0.0", "langchain-nvidia-ai-endpoints>=1.5.0,<2.0.0"],
     "novita": ["langchain-openai>=1.1.6", "requests>=2.32.0"],
     "openrouter": ["langchain-openai>=1.1.6"],
     "xai": ["langchain-openai>=1.1.6", "openai>=1.68.2,<3.0.0", "requests>=2.32.0"],
@@ -123,7 +138,7 @@ PROVIDER_DEPS: dict[str, list[str]] = {
     "redis": ["redis>=7.4.0,<8.0.0", _LC_COMMUNITY],
     "elastic": ["elasticsearch~=8.19", "langchain-elasticsearch~=1.0.0", "opensearch-py==2.8.0"],
     "bing": [_LC_COMMUNITY],  # BingSearchAPIWrapper (community, httpx-based)
-    "cloudflare": [_LC_COMMUNITY],  # CloudflareWorkersAI (community)
+    "cloudflare": ["langchain-cloudflare~=0.3.9"],
     "maritalk": [_LC_COMMUNITY],  # ChatMaritalk (community)
     "searchapi": [_LC_COMMUNITY],  # SearchApiAPIWrapper (community)
     "vectara": [_LC_COMMUNITY],  # Vectara (community)
@@ -131,39 +146,40 @@ PROVIDER_DEPS: dict[str, list[str]] = {
     "homeassistant": ["requests>=2.32.0"],  # REST via requests; no vendor SDK
     "olivya": [],  # httpx REST only (lfx core)
     "agentql": [],  # httpx REST only (lfx core)
+    "figranium": [],  # httpx REST only (lfx core); new in 1.13.0, never lived under lfx.components
     # --- tranche 7: google family + agent SDKs (markers preserved from base) ---
-    # google-auth-oauthlib: imported directly by the google_oauth_token component
-    # (from google_auth_oauthlib.flow import InstalledAppFlow). langchain-google-community
-    # only pulls it behind its [gmail,drive,calendar] extras, so declare it explicitly.
-    "google": [
-        "langchain-google-genai~=4.1.2",
-        "langchain-google-community~=3.0.2",
-        "google-api-python-client~=2.161",
-        "google-auth-oauthlib>=1.2.0,<2.0.0",
-    ],
+    # "google" graduated to the standalone lfx-google bundle so Gemini is
+    # available in every default Langflow install.
     "vertexai": ["langchain-google-vertexai>=3.2.0"],
-    "altk": [
-        "agent-lifecycle-toolkit>=0.10.1,<1.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    ],
+    "altk": [],  # Retired in 1.13.0. Keep saved-node and extra compatibility.
     "codeagents": [
+        # OpenDsStar is a manual opt-in: its DiskCache dependency has no released fix.
+        # Keep the component code, but never add it to managed extras or aggregates.
         "smolagents>=1.8.0",
-        "OpenDsStar==1.0.26; python_version >= '3.11' and python_version < '3.14' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",  # noqa: E501
     ],
     # --- tranche 8: agent/model SDKs (needed the lfx dynamic-import test decoupling) ---
     "composio": ["composio==0.9.2", "composio-langchain==0.9.2"],
     "huggingface": [
         "langchain-huggingface~=1.2.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-        "huggingface-hub[inference]>=1.0.0,<2.0.0",
+        "huggingface-hub>=1.0.0,<2.0.0",
         _LC_COMMUNITY,
     ],
     "nvidia": [
-        "langchain-nvidia-ai-endpoints~=1.0.0",
+        "langchain-nvidia-ai-endpoints>=1.5.0,<2.0.0",
+        "requests>=2.33.0",
         "nv-ingest-client>=26.1.0,<26.3.0 ; python_version >= '3.12'",
         "gassist>=0.0.1; sys_platform == 'win32'",
     ],
     "cuga": [
         "cuga>=0.2.20,<0.3.0; sys_platform != 'darwin' and python_version < '3.14'",
+        "fastmcp>=3.4.10,<4.0.0; sys_platform != 'darwin' and python_version < '3.14'",
         "cuga>=0.2.20,<0.3.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version < '3.14'",
+        "fastmcp>=3.4.10,<4.0.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version < '3.14'",
+        # Temporary compatibility valve: newer releases require cryptography<49.
+        "langchain-litellm==0.5.1; sys_platform != 'darwin' and python_version < '3.14'",
+        "langchain-litellm==0.5.1; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version < '3.14'",  # noqa: E501
+        "litellm>=1.109.1,<1.110.0,!=1.104.0rc1,!=1.107.0; sys_platform != 'darwin' and python_version < '3.14'",
+        "litellm>=1.109.1,<1.110.0,!=1.104.0rc1,!=1.107.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version < '3.14'",  # noqa: E501
     ],
     # --- tranche 9: langwatch evaluator (pure httpx REST; the langwatch SDK extra
     # is for the tracing service, not this component) ---
@@ -191,6 +207,15 @@ _OPTIONAL_DEPS_HEADER = (
 # generated ``all-no-torch`` aggregate so it resolves torch-free. Keep in sync with
 # the per-provider extras above: cuga -> cuga, codeagents -> smolagents.
 TORCH_EXTRAS = frozenset({"cuga", "codeagents"})
+
+# Deprecated aliases for providers that graduated to standalone bundles. They
+# remain installable for compatibility but are intentionally excluded from the
+# generated aggregate extras because Langflow already installs them directly.
+COMPATIBILITY_EXTRAS = {
+    "azure": ["lfx-azure>=0.1.0,<1.0.0"],
+    "google": ["lfx-google>=0.2.5,<1.0.0"],
+    "ollama": ["lfx-ollama>=0.1.0,<1.0.0"],
+}
 
 
 def normalize_extra(name: str) -> str:
@@ -245,8 +270,7 @@ def _shim_source(provider: str, slug: str) -> str:
         '    if exc.name is not None and (exc.name == "lfx_bundles" or exc.name.startswith("lfx_bundles.")):\n'
         "        msg = (\n"
         f"            \"The '{provider}' components moved to the 'lfx-bundles' distribution. \"\n"
-        '            "Install it with:  pip install lfx-bundles   "\n'
-        "            \"(or 'pip install langflow', which bundles it).\"\n"
+        '            "Install it with: pip install lfx-bundles."\n'
         "        )\n"
         '        raise ModuleNotFoundError(msg, name="lfx_bundles") from exc\n'
         "    raise\n"
@@ -318,6 +342,7 @@ def move_provider(provider: str, *, apply: bool) -> list[tuple[str, str]]:
 
 def _render_optional_deps(extras: dict[str, list[str]]) -> str:
     keys = sorted(k for k in extras if k not in ("all", "all-no-torch"))
+    aggregate_keys = [key for key in keys if key not in COMPATIBILITY_EXTRAS]
     lines = ["[project.optional-dependencies]", _OPTIONAL_DEPS_HEADER]
     for key in keys:
         deps = extras[key]
@@ -327,10 +352,10 @@ def _render_optional_deps(extras: dict[str, list[str]]) -> str:
         else:
             lines.append(f"{key} = []")
     lines.append("all = [")
-    lines.extend(f'    "lfx-bundles[{key}]",' for key in keys)
+    lines.extend(f'    "lfx-bundles[{key}]",' for key in aggregate_keys)
     lines.append("]")
     lines.append("all-no-torch = [")
-    lines.extend(f'    "lfx-bundles[{key}]",' for key in keys if key not in TORCH_EXTRAS)
+    lines.extend(f'    "lfx-bundles[{key}]",' for key in aggregate_keys if key not in TORCH_EXTRAS)
     lines.append("]")
     return "\n".join(lines) + "\n"
 
@@ -344,6 +369,7 @@ def update_bundles_pyproject(new_extras: dict[str, list[str]], *, apply: bool) -
     extras = {k: list(v) for k, v in parsed.get("project", {}).get("optional-dependencies", {}).items()}
     extras.pop("all", None)
     extras.pop("all-no-torch", None)
+    extras.update(COMPATIBILITY_EXTRAS)
     extras.update(new_extras)
 
     section = _render_optional_deps(extras)
@@ -434,7 +460,11 @@ def main() -> int:
     new_extras: dict[str, list[str]] = {}
     print("== move providers + shims ==")
     for provider in selected:
-        plan[provider] = move_provider(provider, apply=args.apply)
+        if provider in PRE_CONSOLIDATED_PROVIDERS:
+            print(f"  {provider}: born in lfx-bundles; skipping move and migration discovery")
+            plan[provider] = []
+        else:
+            plan[provider] = move_provider(provider, apply=args.apply)
         new_extras[normalize_extra(provider)] = PROVIDER_DEPS[provider]
 
     print("== merge per-provider extras ==")

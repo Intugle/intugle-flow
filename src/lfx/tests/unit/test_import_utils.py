@@ -124,10 +124,9 @@ class TestImportAttr:
         module_result = import_mod("processing", "__module__", "lfx.components")
         assert hasattr(module_result, "__name__")
 
-        # Test class import - KnowledgeComponent's module imports langchain_chroma /
-        # langflow, which are absent in the engine-only lfx env, so this fails.
-        with pytest.raises((ImportError, ModuleNotFoundError)):
-            import_mod("KnowledgeComponent", "knowledge", "lfx.components.files_and_knowledge")
+        # Knowledge is a core component and imports without a provider SDK.
+        class_result = import_mod("KnowledgeComponent", "knowledge", "lfx.components.files_and_knowledge")
+        assert class_result.__name__ == "KnowledgeComponent"
 
     def test_caching_independence(self):
         """Test that import_mod doesn't interfere with Python's module caching."""

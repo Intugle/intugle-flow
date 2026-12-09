@@ -2,6 +2,9 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+
+pytest.importorskip("lfx_bundles")
+
 from lfx.components.perplexity.perplexity import PerplexityComponent
 from lfx.custom.custom_component.component import Component
 from lfx.custom.utils import build_custom_component_template
@@ -36,6 +39,12 @@ class TestPerplexityComponent(ComponentTestBaseWithoutClient):
     def file_names_mapping(self):
         # No historical version snapshots to validate this component against.
         return []
+
+    @pytest.fixture
+    def skipped_outputs(self):
+        return {
+            "text_output": "sends the prompt to a live LLM",
+        }
 
     def test_initialization(self, component_class):
         component = component_class()

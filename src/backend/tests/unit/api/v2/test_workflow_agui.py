@@ -15,12 +15,13 @@ import asyncio
 import contextlib
 import json
 import time
+from collections.abc import Iterator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException, Request
 from httpx import AsyncClient
 from langflow.services.database.models.flow.model import Flow
 from lfx.services.deps import session_scope
@@ -38,6 +39,9 @@ def _agui_body(flow_id, *, message: str = "hello", mode: str = "sync", tweaks: d
         "mode": mode,
         "stream_protocol": "agui",
         "session_id": "thread-1",
+        # These assertions describe the canvas, which asks for graph state the
+        # way the frontend does. ``agui`` alone no longer implies it.
+        "expose_graph_state": True,
     }
     if tweaks:
         body["tweaks"] = tweaks
@@ -99,6 +103,88 @@ async def chatbot_flow(created_api_key, json_memory_chatbot_no_llm):
         flow = await session.get(Flow, flow_id)
         if flow:
             await session.delete(flow)
+
+
+@pytest.fixture
+def paused_background_producer(monkeypatch: pytest.MonkeyPatch) -> Iterator[asyncio.Event]:
+    """Hold the real workflow producer until stop tests have exercised an in-flight job."""
+    from langflow.api.v2 import workflow_execution
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    generate_flow_events = workflow_execution.generate_flow_events
+
+    async def paused_generate_flow_events(*args, **kwargs):
+        """Signal that execution started and wait for cancellation or fixture cleanup."""
+        started.set()
+        await release.wait()
+        await generate_flow_events(*args, **kwargs)
+
+    monkeypatch.setattr(workflow_execution, "generate_flow_events", paused_generate_flow_events)
+    yield started
+    release.set()
+
+
+@pytest.mark.anyio
+async def test_workflow_host_resolve_caller_accepts_external_only_credential(tmp_path):
+    from unittest.mock import patch
+
+    from langflow.api.v2.workflow_host import LangflowWorkflowHost
+    from langflow.services.auth.context import clear_current_auth_context
+    from langflow.services.auth.external import identity_from_claims, set_current_external_access_context
+    from langflow.services.auth.service import AuthService
+    from langflow.services.database.models.user.model import User
+    from lfx.services.settings.auth import AuthSettings
+    from pydantic import SecretStr
+
+    settings = AuthSettings(CONFIG_DIR=str(tmp_path))
+    settings.SECRET_KEY = SecretStr("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")  # pragma: allowlist secret
+    settings.AUTO_LOGIN = False
+    settings.EXTERNAL_AUTH_ENABLED = True
+    settings.EXTERNAL_AUTH_TRUSTED_JWT_DECODE = True
+    settings.EXTERNAL_AUTH_PROVIDER = "external"
+    settings.EXTERNAL_AUTH_TOKEN_HEADER = "X-External-Auth"  # noqa: S105
+    settings_service = SimpleNamespace(
+        auth_settings=settings,
+        settings=SimpleNamespace(config_dir=str(tmp_path)),
+    )
+    service = AuthService(settings_service)
+    owner = User(id=uuid4(), username="owner", password="hashed", is_active=True, is_superuser=False)  # noqa: S106
+    credential = "external-workflow-credential"  # pragma: allowlist secret
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [(b"x-external-auth", credential.encode())],
+            "query_string": b"",
+        }
+    )
+    identity = identity_from_claims({"sub": "external-workflow-subject"}, settings)
+    resolver = AsyncMock(return_value=identity)
+    db = AsyncMock()
+
+    @contextlib.asynccontextmanager
+    async def db_scope():
+        yield db
+
+    try:
+        with (
+            patch("langflow.services.auth.utils._auth_service", return_value=service),
+            patch("langflow.services.auth.utils.get_settings_service", return_value=settings_service),
+            patch("langflow.services.auth.utils.set_authenticated_telemetry_user"),
+            patch("langflow.services.auth.utils.session_scope", new=db_scope),
+            patch("langflow.services.auth.service.resolve_external_identity", new=resolver),
+            patch.object(service, "_materialize_external_user", new=AsyncMock(return_value=owner)),
+            patch.object(service, "_reconcile_verified_external_groups", new=AsyncMock()),
+        ):
+            result = await LangflowWorkflowHost().resolve_caller(request)
+    finally:
+        clear_current_auth_context()
+        set_current_external_access_context(None)
+
+    assert result.id == owner.id
+    resolver.assert_awaited_once_with(credential, settings)
 
 
 class TestAGUIRequestContract:
@@ -295,8 +381,48 @@ class TestAGUIModeDispatch:
 class TestV2WorkflowAdmission:
     """Route-level admission checks before workflow execution dispatch."""
 
-    def test_non_owner_data_override_is_hidden_as_404(self):
-        """Execute-only sharees must not inject alternate graph data into shared flows."""
+    def test_non_owner_data_override_is_dropped_not_denied(self, monkeypatch):
+        """Execute-only callers run the stored graph; their injected data never reaches it.
+
+        This asserted a 404 until LE-1905. The Playground always posts the
+        canvas, so denying the override made every non-owner's Playground run
+        fail with "Flow does not exist" on a flow they were reading — while the
+        same user running the same flow through the API succeeded. The security
+        property is unchanged and still asserted here: the caller-supplied graph
+        does not run.
+        """
+        from langflow.api.v2 import workflow as workflow_module
+        from langflow.services.deps import get_settings_service
+        from lfx.schema.workflow import WorkflowRunRequest
+        from lfx.workflow.converters import parse_workflow_run_request
+
+        monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", False)
+        flow_id = uuid4()
+        flow = SimpleNamespace(
+            id=flow_id,
+            user_id=uuid4(),
+            workspace_id=None,
+            folder_id=None,
+            data={"nodes": [], "edges": []},
+            name="shared",
+        )
+        parsed = parse_workflow_run_request(
+            WorkflowRunRequest(
+                flow_id=str(flow_id),
+                input_value="hi",
+                mode="stream",
+                data={"nodes": [{"id": "injected"}], "edges": []},
+            )
+        )
+
+        gated = workflow_module._apply_execution_gates(parsed, flow, SimpleNamespace(id=uuid4(), is_superuser=False))
+
+        assert gated.data is None
+        assert gated.input_value == "hi"
+
+    @pytest.mark.parametrize("mode", ["sync", "stream"])
+    def test_non_owner_tweaks_are_dropped(self, mode: str):
+        """Execute-only callers must not override stored component parameters."""
         from langflow.api.v2 import workflow as workflow_module
         from lfx.schema.workflow import WorkflowRunRequest
         from lfx.workflow.converters import parse_workflow_run_request
@@ -310,28 +436,250 @@ class TestV2WorkflowAdmission:
             data={"nodes": [], "edges": []},
             name="shared",
         )
-        # A non-owner caller passing a data override hits the gate the production
-        # router runs via host.stream_response -> build_stream_response.
         parsed = parse_workflow_run_request(
             WorkflowRunRequest(
                 flow_id=str(flow_id),
                 input_value="hi",
-                mode="stream",
-                data={"nodes": [], "edges": []},
+                mode=mode,
+                tweaks={"component-id": {"model_name": "owner-only-model"}},
             )
         )
 
+        gated = workflow_module._apply_execution_gates(parsed, flow, SimpleNamespace(id=uuid4(), is_superuser=False))
+
+        # Stored component parameters still win; only the denial shape changed.
+        assert gated.tweaks == {}
+
+    @pytest.mark.parametrize("mode", ["sync", "stream"])
+    def test_owner_tweaks_remain_supported(self, mode: str):
+        """The owner keeps the existing debugging and parameter-override workflow."""
+        from langflow.api.v2 import workflow as workflow_module
+        from lfx.schema.workflow import WorkflowRunRequest
+        from lfx.workflow.converters import parse_workflow_run_request
+
+        owner_id = uuid4()
+        flow_id = uuid4()
+        flow = SimpleNamespace(
+            id=flow_id,
+            user_id=owner_id,
+            workspace_id=None,
+            folder_id=None,
+            data={"nodes": [], "edges": []},
+            name="owned",
+        )
+        parsed = parse_workflow_run_request(
+            WorkflowRunRequest(
+                flow_id=str(flow_id),
+                input_value="hi",
+                mode=mode,
+                tweaks={"component-id": {"input_value": "owner override"}},
+            )
+        )
+
+        # ``is_superuser`` is part of ``UserRead``; the component policy gate reads it for
+        # both the inline and the stored-graph branch.
+        gated = workflow_module._apply_execution_gates(parsed, flow, SimpleNamespace(id=owner_id, is_superuser=False))
+
+        assert gated.tweaks == parsed.tweaks
+
+
+class TestV2WorkflowDelegatedErrorPolicy:
+    """Delegated execution hides internals while owner debugging stays intact."""
+
+    @pytest.mark.parametrize("caller_kind", ["delegate", "owner"])
+    def test_stored_flow_validation_detail_depends_on_flow_ownership(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller_kind: str,
+    ):
+        from langflow.api.v2 import workflow as workflow_module
+        from langflow.api.v2 import workflow_validation
+        from lfx.schema.workflow import WorkflowRunRequest
+        from lfx.utils.flow_validation import CustomComponentValidationError
+        from lfx.workflow.converters import parse_workflow_run_request
+
+        sensitive_detail = "blocked owner component SecretProviderNode-1"
+        owner_id = uuid4()
+        caller_id = owner_id if caller_kind == "owner" else uuid4()
+        flow = SimpleNamespace(
+            id=uuid4(),
+            user_id=owner_id,
+            data={"nodes": [{"id": "SecretProviderNode-1"}], "edges": []},
+            name="shared",
+        )
+        parsed = parse_workflow_run_request(WorkflowRunRequest(flow_id=str(flow.id), input_value="hi", mode="sync"))
+        # The stored-graph branch runs the caller-aware policy gate, so a stored-flow
+        # rejection surfaces from there.
+        monkeypatch.setattr(
+            workflow_validation,
+            "prepare_flow_build_for_user_from_cache",
+            MagicMock(side_effect=CustomComponentValidationError(sensitive_detail)),
+        )
+
         with pytest.raises(HTTPException) as exc_info:
-            workflow_module.build_stream_response(
+            workflow_module._apply_execution_gates(
                 parsed,
                 flow,
-                SimpleNamespace(id=uuid4()),
-                stream_protocol="langflow",
-                background_tasks=SimpleNamespace(),
+                SimpleNamespace(id=caller_id, is_superuser=False),
             )
 
-        assert exc_info.value.status_code == 404
-        assert exc_info.value.detail["code"] == "FLOW_NOT_FOUND"
+        assert exc_info.value.status_code == 400
+        if caller_kind == "owner":
+            assert sensitive_detail in str(exc_info.value.detail)
+        else:
+            assert exc_info.value.detail == "Workflow execution failed."
+            assert sensitive_detail not in str(exc_info.value.detail)
+
+    @pytest.mark.parametrize("caller_kind", ["delegate", "owner"])
+    async def test_sync_missing_data_detail_depends_on_flow_ownership(
+        self,
+        caller_kind: str,
+    ):
+        from langflow.api.v2 import workflow as workflow_module
+        from lfx.workflow.converters import ParsedWorkflowRun
+
+        owner_id = uuid4()
+        caller_id = owner_id if caller_kind == "owner" else uuid4()
+        private_flow_id = uuid4()
+        requested_endpoint_name = "shared-flow-endpoint"
+        flow = SimpleNamespace(
+            id=private_flow_id,
+            user_id=owner_id,
+            data=None,
+            name="shared",
+        )
+        parsed = ParsedWorkflowRun(
+            flow_id=requested_endpoint_name,
+            input_value="hi",
+            mode="sync",
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await workflow_module.run_sync_with_mapping(
+                parsed,
+                flow,
+                SimpleNamespace(id=caller_id, is_superuser=False),
+                http_request=Request({"type": "http", "headers": []}),
+                background_tasks=BackgroundTasks(),
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["flow_id"] == requested_endpoint_name
+        message = exc_info.value.detail["message"]
+        if caller_kind == "owner":
+            assert str(private_flow_id) in message
+        else:
+            assert message == "Workflow execution failed."
+            assert str(private_flow_id) not in str(exc_info.value.detail)
+
+    @pytest.mark.parametrize("caller_kind", ["delegate", "owner"])
+    async def test_sync_error_detail_depends_on_flow_ownership(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller_kind: str,
+    ):
+        from langflow.api.v2 import workflow_execution as wf_exec
+        from lfx.workflow.converters import ParsedWorkflowRun
+
+        sensitive_detail = "sensitive-owner-runtime-detail"
+        owner_id = uuid4()
+        is_owner = caller_kind == "owner"
+        caller_id = owner_id if is_owner else uuid4()
+        flow = SimpleNamespace(
+            id=uuid4(),
+            user_id=owner_id,
+            updated_at=None,
+            data={"nodes": [], "edges": []},
+            name="shared",
+        )
+        graph = MagicMock()
+        graph.get_terminal_nodes.return_value = []
+        monkeypatch.setattr(wf_exec.Graph, "from_payload", MagicMock(return_value=graph))
+        job_service = SimpleNamespace(
+            create_job=AsyncMock(),
+            execute_with_status=AsyncMock(side_effect=RuntimeError(sensitive_detail)),
+        )
+        monkeypatch.setattr(wf_exec, "get_job_service", lambda: job_service)
+
+        response = await wf_exec.execute_sync_workflow(
+            parsed=ParsedWorkflowRun(flow_id=str(flow.id), input_value="hi", mode="sync"),
+            flow=flow,
+            job_id=uuid4(),
+            current_user=SimpleNamespace(id=caller_id),
+            background_tasks=SimpleNamespace(),
+            http_request=None,
+        )
+
+        error_text = response.errors[0].error
+        if is_owner:
+            assert sensitive_detail in error_text
+        else:
+            assert sensitive_detail not in error_text
+            assert error_text == "Workflow execution failed."
+
+    @pytest.mark.parametrize("caller_kind", ["owner", "delegate", "public"])
+    async def test_sync_memory_auto_capture_requires_owner_execution_principal(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller_kind: str,
+    ):
+        """The shared executor must not spend an owner's MemoryBase credentials for another principal."""
+        from langflow.api.v2 import workflow_execution as wf_exec
+        from langflow.services.authorization.public_access import PUBLIC_ANONYMOUS_ACTOR_ID
+        from lfx.workflow.converters import ParsedWorkflowRun
+
+        owner_id = uuid4()
+        caller_id = {
+            "owner": owner_id,
+            "delegate": uuid4(),
+            "public": PUBLIC_ANONYMOUS_ACTOR_ID,
+        }[caller_kind]
+        flow = SimpleNamespace(
+            id=uuid4(),
+            user_id=owner_id,
+            updated_at=None,
+            data={"nodes": [], "edges": []},
+            name="shared",
+        )
+        job_id = uuid4()
+        graph = MagicMock(run_id=str(job_id))
+        graph.get_terminal_nodes.return_value = []
+        graph_factory = MagicMock(return_value=graph)
+        monkeypatch.setattr(wf_exec.Graph, "from_payload", graph_factory)
+
+        expected_response = SimpleNamespace(outputs={})
+        monkeypatch.setattr(wf_exec, "run_response_to_workflow_response", MagicMock(return_value=expected_response))
+        job_service = SimpleNamespace(
+            create_job=AsyncMock(),
+            execute_with_status=AsyncMock(return_value=([], "effective-session")),
+            set_result=AsyncMock(),
+        )
+        hook = AsyncMock()
+        task_service = SimpleNamespace(fire_and_forget_task=AsyncMock())
+        monkeypatch.setattr(wf_exec, "get_job_service", lambda: job_service)
+        monkeypatch.setattr(wf_exec, "get_memory_base_service", lambda: SimpleNamespace(on_flow_output=hook))
+        monkeypatch.setattr(wf_exec, "get_task_service", lambda: task_service)
+
+        response = await wf_exec.execute_sync_workflow(
+            parsed=ParsedWorkflowRun(flow_id=str(flow.id), input_value="hi", mode="sync"),
+            flow=flow,
+            job_id=job_id,
+            current_user=SimpleNamespace(id=caller_id),
+            background_tasks=SimpleNamespace(),
+            http_request=None,
+        )
+
+        assert response is expected_response
+        assert graph_factory.call_args.kwargs["user_id"] == str(caller_id)
+        if caller_kind == "owner":
+            task_service.fire_and_forget_task.assert_awaited_once_with(
+                hook,
+                flow_id=flow.id,
+                session_id="effective-session",
+                job_id=job_id,
+            )
+        else:
+            task_service.fire_and_forget_task.assert_not_awaited()
 
     async def test_execute_permission_denial_is_hidden_as_404(self, monkeypatch: pytest.MonkeyPatch):
         """A denied share-aware fetch must not leak flow existence as a raw 403."""
@@ -385,6 +733,27 @@ class TestV2WorkflowAdmission:
         assert exc_info.value.detail["flow_id"] == "my-endpoint"
         assert str(resolved_uuid) not in str(exc_info.value.detail)
 
+    async def test_workflow_host_always_enforces_authorization(self, monkeypatch: pytest.MonkeyPatch):
+        """Enabling the warm registry must not bypass the normal per-flow guard."""
+        from langflow.api.v2 import workflow as workflow_module
+        from langflow.api.v2.workflow_host import LangflowWorkflowHost
+        from lfx.workflow.actions import WorkflowAction
+        from lfx.workflow.host import ResolvedFlow
+
+        flow = SimpleNamespace(id=uuid4(), user_id=uuid4(), workspace_id=None, folder_id=None)
+        resolved = ResolvedFlow(flow_id=str(flow.id), graph=flow)
+        authorize = AsyncMock()
+        monkeypatch.setattr(workflow_module, "authorize_flow_action", authorize)
+
+        await LangflowWorkflowHost().authorize(SimpleNamespace(id=uuid4()), resolved, WorkflowAction.EXECUTE)
+
+        authorize.assert_awaited_once_with(
+            ANY,
+            flow,
+            WorkflowAction.EXECUTE,
+            requested_id=str(flow.id),
+        )
+
     async def test_db_lock_during_authorize_yields_503_contract(self, monkeypatch: pytest.MonkeyPatch):
         """A transient DB lock during permission enforcement must surface as 503 DATABASE_ERROR."""
         from langflow.api.v2 import workflow as workflow_module
@@ -427,24 +796,63 @@ class TestV2WorkflowAdmission:
             name="private",
         )
 
-        def _reject(_flow_data):
+        def _reject(_flow_data, *, is_superuser):  # noqa: ARG001
             message = "custom components are disabled"
             raise CustomComponentValidationError(message)
 
-        monkeypatch.setattr(wf_val, "validate_flow_for_current_settings", _reject)
+        # The stored-graph branch runs the caller-aware gate, which also carries the
+        # global policy this test asserts on.
+        monkeypatch.setattr(wf_val, "prepare_flow_build_for_user_from_cache", _reject)
         parsed = parse_workflow_run_request(WorkflowRunRequest(flow_id=str(flow_id), input_value="hi", mode="stream"))
 
         with pytest.raises(HTTPException) as exc_info:
             workflow_module.build_stream_response(
                 parsed,
                 flow,
-                SimpleNamespace(id=flow.user_id),
+                SimpleNamespace(id=flow.user_id, is_superuser=False),
                 stream_protocol="langflow",
                 background_tasks=SimpleNamespace(),
             )
 
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == "custom components are disabled"
+
+    def test_private_route_maps_catalog_identity_unavailable_to_503(self, monkeypatch: pytest.MonkeyPatch):
+        """Authenticated callers retain the retryable identity-initialization detail."""
+        from langflow.api.v2 import workflow as workflow_module
+        from langflow.api.v2 import workflow_validation as wf_val
+        from lfx.schema.workflow import WorkflowRunRequest
+        from lfx.utils.flow_validation import CatalogPolicyIdentityUnavailableError
+        from lfx.workflow.converters import parse_workflow_run_request
+
+        flow_id = uuid4()
+        flow = SimpleNamespace(
+            id=flow_id,
+            user_id=uuid4(),
+            workspace_id=None,
+            folder_id=None,
+            data={"nodes": [], "edges": []},
+            name="private",
+        )
+        detail = "Catalog policy component identities are still initializing. Please try again in a few seconds."
+
+        def _retry(_flow_data, *, is_superuser):  # noqa: ARG001
+            raise CatalogPolicyIdentityUnavailableError(detail)
+
+        monkeypatch.setattr(wf_val, "prepare_flow_build_for_user_from_cache", _retry)
+        parsed = parse_workflow_run_request(WorkflowRunRequest(flow_id=str(flow_id), input_value="hi", mode="stream"))
+
+        with pytest.raises(HTTPException) as exc_info:
+            workflow_module.build_stream_response(
+                parsed,
+                flow,
+                SimpleNamespace(id=flow.user_id, is_superuser=False),
+                stream_protocol="langflow",
+                background_tasks=SimpleNamespace(),
+            )
+
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.detail == detail
 
 
 class TestAGUIStreaming:
@@ -504,6 +912,9 @@ class TestAGUIStreaming:
                 background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="", mode="stream"),
                 current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
+                expose_error_details=True,
             )
         ]
 
@@ -511,11 +922,13 @@ class TestAGUIStreaming:
         assert event_types == ["token", "token", "error"]
 
     @pytest.mark.parametrize(("stream_protocol", "terminal_type"), [("agui", "RUN_ERROR"), ("langflow", "error")])
+    @pytest.mark.parametrize("expose_error_details", [False, True])
     async def test_stream_enforces_execution_timeout(
         self,
         monkeypatch: pytest.MonkeyPatch,
         stream_protocol: str,
         terminal_type: str,
+        expose_error_details,
     ):
         """A run that exceeds the wall-clock ceiling ends in a sanitized terminal error, not a hang."""
         from langflow.api.v2 import workflow_execution as wf_exec
@@ -540,6 +953,9 @@ class TestAGUIStreaming:
                 background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="stream"),
                 current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
+                expose_error_details=expose_error_details,
             )
         ]
 
@@ -581,6 +997,9 @@ class TestAGUIStreaming:
                 background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="", mode="stream"),
                 current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
+                expose_error_details=True,
             )
         ]
 
@@ -618,6 +1037,9 @@ class TestAGUIStreaming:
                 background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="", mode="stream"),
                 current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
+                expose_error_details=True,
             )
         ]
 
@@ -626,6 +1048,50 @@ class TestAGUIStreaming:
         assert payload_types.count(terminal_type) == 1
         assert payload_types[-1] == terminal_type
         assert "early boom" in json.dumps(payloads[-1])
+
+    @pytest.mark.parametrize("expose_error_details", [False, True])
+    async def test_stream_fallback_error_detail_depends_on_execution_policy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        expose_error_details: bool,
+    ):
+        """Delegated streams hide runtime detail while owner streams retain it."""
+        from langflow.api.v2 import workflow_execution as wf_exec
+        from lfx.workflow.adapters import StreamAdapterContext, get_stream_adapter
+        from lfx.workflow.converters import ParsedWorkflowRun
+
+        sensitive_detail = "sensitive-stream-provider-detail"
+
+        async def fake_generate_flow_events(**_kwargs):
+            raise RuntimeError(sensitive_detail)
+
+        monkeypatch.setattr(wf_exec, "generate_flow_events", fake_generate_flow_events)
+        adapter = get_stream_adapter(
+            "langflow",
+            StreamAdapterContext(run_id="run-1", thread_id="thread-1"),
+        )
+        frames = [
+            frame
+            async for frame, _event_type in wf_exec._stream_event_frames(
+                adapter=adapter,
+                flow_id=uuid4(),
+                flow_name="flow",
+                background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
+                parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="", mode="stream"),
+                current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
+                expose_error_details=expose_error_details,
+            )
+        ]
+
+        body = json.dumps(_sse_payloads(frames))
+        if expose_error_details:
+            assert sensitive_detail in body
+        else:
+            assert sensitive_detail not in body
+            assert "Workflow execution failed." in body
 
     async def test_agui_stream_emits_end_side_channel_for_build_duration(self, monkeypatch: pytest.MonkeyPatch):
         """The AG-UI stream must preserve v1 end payloads for chat build-duration persistence."""
@@ -661,6 +1127,8 @@ class TestAGUIStreaming:
                 background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="", mode="stream"),
                 current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
             )
         ]
 
@@ -677,6 +1145,63 @@ class TestAGUIStreaming:
                 "value": {"event_type": "end", "data": {"build_duration": 1.25}},
             }
         ]
+
+    async def test_side_channel_is_dropped_when_graph_state_is_not_exposed(self, monkeypatch: pytest.MonkeyPatch):
+        """``expose_graph_state=False`` also silences the raw v1 side-channel.
+
+        It carries EventManager payloads verbatim, which is exactly what a
+        caller asking for the narrowed stream opted out of; such a client reads
+        the AG-UI ``TEXT_MESSAGE_*`` primitives instead. Driven through the real
+        parser so the wire field -> side-channel derivation is what is under
+        test, not a hand-set flag.
+        """
+        from langflow.api.v2 import workflow_execution as wf_exec
+        from lfx.schema.workflow import WorkflowRunRequest
+        from lfx.workflow.converters import parse_workflow_run_request
+
+        async def fake_generate_flow_events(**kwargs):
+            event_queue = kwargs["event_manager"].queue
+            payload = json.dumps({"event": "end", "data": {"build_duration": 1.25}}).encode()
+            event_queue.put_nowait(("end-1", payload, time.time()))
+            await event_queue.put((None, None, time.time()))
+
+        class FakeAdapter:
+            name = "agui"
+
+            def initial_events(self):
+                return []
+
+            def final_events(self):
+                return []
+
+            def translate(self, _event_type, _event_data):
+                return []
+
+        monkeypatch.setattr(wf_exec, "generate_flow_events", fake_generate_flow_events)
+
+        frames = [
+            frame
+            async for frame, _event_type in wf_exec._stream_event_frames(
+                adapter=FakeAdapter(),
+                flow_id=uuid4(),
+                flow_name="flow",
+                background_tasks=SimpleNamespace(add_task=lambda *_args, **_kwargs: None),
+                parsed=parse_workflow_run_request(
+                    WorkflowRunRequest(
+                        flow_id=str(uuid4()),
+                        input_value="",
+                        mode="stream",
+                        stream_protocol="agui",
+                        expose_graph_state=False,
+                    )
+                ),
+                current_user=SimpleNamespace(id=uuid4()),
+                protocol="v2",
+                execution_family="workflow_v2",
+            )
+        ]
+
+        assert "langflow.event" not in json.dumps(_sse_payloads(frames))
 
     async def test_stream_emits_run_lifecycle_events(
         self,
@@ -752,6 +1277,68 @@ class TestAGUIStreaming:
             # loop emits end_vertex per node) so the canvas can color nodes.
             assert "STEP_FINISHED" in body
             assert "STATE_DELTA" in body
+        finally:
+            async with session_scope() as session:
+                flow = await session.get(Flow, flow_id)
+                if flow:
+                    await session.delete(flow)
+
+    async def test_stream_real_flow_without_graph_state(
+        self,
+        client: AsyncClient,
+        created_api_key,
+        json_memory_chatbot_no_llm,
+    ):
+        """``expose_graph_state: false`` yields the conversation and nothing else.
+
+        The mirror of ``test_stream_real_flow_runs_without_error``: same flow,
+        same pipeline, but the caller opted out. Proves the request field reaches
+        the translator through the whole stack, not just at the unit seam.
+        """
+        raw = json.loads(json_memory_chatbot_no_llm)
+        flow_data = raw.get("data", raw)
+        flow_id = uuid4()
+        async with session_scope() as session:
+            flow = Flow(
+                id=flow_id,
+                name="AG-UI Memory Chatbot Flow (no graph state)",
+                data=flow_data,
+                user_id=created_api_key.user_id,
+            )
+            session.add(flow)
+            await session.flush()
+
+        try:
+            body_json = _agui_body(flow_id, message="hello from agui", mode="stream")
+            body_json["expose_graph_state"] = False
+            response = await client.post(
+                "api/v2/workflows",
+                json=body_json,
+                headers={"x-api-key": created_api_key.api_key},
+            )
+
+            assert response.status_code == 200
+            body = response.text
+
+            # The conversation is untouched.
+            assert "RUN_STARTED" in body
+            assert "RUN_FINISHED" in body
+            assert "RUN_ERROR" not in body
+            assert "TEXT_MESSAGE_START" in body
+            assert "TEXT_MESSAGE_CONTENT" in body
+
+            # The flow's internals are not.
+            assert "STATE_SNAPSHOT" not in body
+            assert "STATE_DELTA" not in body
+            assert "STEP_STARTED" not in body
+            assert "STEP_FINISHED" not in body
+            assert "langflow.event" not in body
+            assert "langflow.log" not in body
+            # No component id anywhere on the wire.
+            node_ids = [node["id"] for node in flow_data["nodes"]]
+            assert node_ids, "fixture flow must have nodes for this assertion to mean anything"
+            for node_id in node_ids:
+                assert node_id not in body
         finally:
             async with session_scope() as session:
                 flow = await session.get(Flow, flow_id)
@@ -964,6 +1551,7 @@ class TestAGUICancellation:
         client: AsyncClient,
         created_api_key,
         chatbot_flow,
+        paused_background_producer,
     ):
         """POST /workflows/stop cancels a background run by its job id."""
         headers = {"x-api-key": created_api_key.api_key}
@@ -974,6 +1562,7 @@ class TestAGUICancellation:
         )
         assert start.status_code == 200
         job_id = start.json()["job_id"]
+        await asyncio.wait_for(paused_background_producer.wait(), timeout=10)
 
         stop = await client.post("api/v2/workflows/stop", json={"job_id": job_id}, headers=headers)
 
@@ -1126,13 +1715,14 @@ class TestAGUIBackgroundJobStatus:
         monkeypatch.setattr(wf_bg, "_stream_event_frames", fake_stream_event_frames)
         monkeypatch.setattr(wf_bg, "_finalize_job_status", AsyncMock())
 
+        owner_id = uuid4()
         bg_run = wf_bg._BackgroundRun(user_id=str(uuid4()))
         await wf_bg._buffer_background_run(
             bg_run=bg_run,
-            flow=SimpleNamespace(id=uuid4(), name="flow"),
+            flow=SimpleNamespace(id=uuid4(), user_id=owner_id, name="flow"),
             parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="background"),
             job_id=str(job_id),
-            current_user=SimpleNamespace(id=uuid4()),
+            current_user=SimpleNamespace(id=owner_id),
             stream_protocol="agui",
         )
 
@@ -1167,10 +1757,11 @@ class TestAGUIBackgroundJobStatus:
         monkeypatch.setattr(wf_bg, "_stream_event_frames", fake_stream_event_frames)
         monkeypatch.setattr(wf_bg, "_finalize_job_status", AsyncMock())
 
+        owner_id = uuid4()
         bg_run = wf_bg._BackgroundRun(user_id=str(uuid4()))
         await wf_bg._buffer_background_run(
             bg_run=bg_run,
-            flow=SimpleNamespace(id=uuid4(), name="flow"),
+            flow=SimpleNamespace(id=uuid4(), user_id=owner_id, name="flow"),
             parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="background"),
             job_id=str(job_id),
             current_user=SimpleNamespace(id=uuid4()),
@@ -1178,6 +1769,45 @@ class TestAGUIBackgroundJobStatus:
         )
 
         assert (job_id, workflow_module.JobStatus.IN_PROGRESS, False) in updates
+
+    @pytest.mark.parametrize("caller_kind", ["delegate", "owner"])
+    async def test_background_buffer_error_exposure_follows_flow_ownership(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller_kind: str,
+    ):
+        """Only the flow owner may see runtime error detail in a background run."""
+        from langflow.api.v2 import workflow_background as wf_bg
+        from lfx.workflow.converters import ParsedWorkflowRun
+
+        captured: dict = {}
+
+        class FakeAdapter:
+            terminal_error_type = "RUN_ERROR"
+
+            def cancel_events(self, _reason):
+                return []
+
+        async def fake_stream_event_frames(**kwargs):
+            captured.update(kwargs)
+            yield b"data: {}\n\n", "RUN_FINISHED"
+
+        monkeypatch.setattr(wf_bg, "get_stream_adapter", lambda *_args, **_kwargs: FakeAdapter())
+        monkeypatch.setattr(wf_bg, "_stream_event_frames", fake_stream_event_frames)
+        monkeypatch.setattr(wf_bg, "_finalize_job_status", AsyncMock())
+
+        owner_id = uuid4()
+        caller_id = owner_id if caller_kind == "owner" else uuid4()
+        await wf_bg._buffer_background_run(
+            bg_run=wf_bg._BackgroundRun(user_id=str(caller_id)),
+            flow=SimpleNamespace(id=uuid4(), user_id=owner_id, name="flow"),
+            parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="background"),
+            job_id=str(uuid4()),
+            current_user=SimpleNamespace(id=caller_id),
+            stream_protocol="agui",
+        )
+
+        assert captured["expose_error_details"] is (caller_kind == "owner")
 
     async def test_cancelled_agui_buffer_wakes_tail_reader_with_closed_text_and_run_finished(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1188,12 +1818,14 @@ class TestAGUIBackgroundJobStatus:
         from lfx.workflow.converters import ParsedWorkflowRun
 
         started = asyncio.Event()
+        captured: dict = {}
 
         class FakeJobService:
             async def update_job_status(self, *_args, **_kwargs):
                 return None
 
         async def fake_generate_flow_events(**kwargs):
+            captured.update(kwargs)
             kwargs["event_manager"].on_token(data={"id": "m1", "chunk": "partial"})
             started.set()
             await asyncio.Event().wait()
@@ -1205,15 +1837,19 @@ class TestAGUIBackgroundJobStatus:
         monkeypatch.setattr(wf_bg, "get_job_service", lambda: FakeJobService())
         monkeypatch.setattr(wf_bg, "_finalize_job_status", AsyncMock())
         monkeypatch.setattr(wf_exec, "generate_flow_events", fake_generate_flow_events)
+        # Synthetic jobs have no trace row. Keep real database latency out of
+        # the cancellation handshake, just like status updates above.
+        monkeypatch.setattr(wf_exec, "_queued_trace_link_for", AsyncMock(return_value=None))
 
+        owner_id = uuid4()
         bg_run = wf_bg._BackgroundRun(user_id=str(uuid4()), stream_protocol="agui")
         buffer_task = asyncio.create_task(
             wf_bg._buffer_background_run(
                 bg_run=bg_run,
-                flow=SimpleNamespace(id=uuid4(), name="flow"),
+                flow=SimpleNamespace(id=uuid4(), user_id=owner_id, name="flow"),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="background"),
                 job_id=str(uuid4()),
-                current_user=SimpleNamespace(id=uuid4()),
+                current_user=SimpleNamespace(id=owner_id),
                 stream_protocol="agui",
             )
         )
@@ -1243,6 +1879,7 @@ class TestAGUIBackgroundJobStatus:
         assert tail_payloads[0]["messageId"] == "m1"
         assert tail_payloads[1]["name"] == "langflow.run.cancelled"
         assert tail_payloads[1]["value"]["reason"] == "Workflow run cancelled."
+        assert captured["expose_error_details"] is True
 
     async def test_cancelled_langflow_buffer_wakes_tail_reader_with_langflow_cancelled(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1253,12 +1890,14 @@ class TestAGUIBackgroundJobStatus:
         from lfx.workflow.converters import ParsedWorkflowRun
 
         started = asyncio.Event()
+        captured: dict = {}
 
         class FakeJobService:
             async def update_job_status(self, *_args, **_kwargs):
                 return None
 
         async def fake_generate_flow_events(**kwargs):
+            captured.update(kwargs)
             kwargs["event_manager"].on_token(data={"id": "m1", "chunk": "partial"})
             started.set()
             await asyncio.Event().wait()
@@ -1270,12 +1909,14 @@ class TestAGUIBackgroundJobStatus:
         monkeypatch.setattr(wf_bg, "get_job_service", lambda: FakeJobService())
         monkeypatch.setattr(wf_bg, "_finalize_job_status", AsyncMock())
         monkeypatch.setattr(wf_exec, "generate_flow_events", fake_generate_flow_events)
+        monkeypatch.setattr(wf_exec, "_queued_trace_link_for", AsyncMock(return_value=None))
 
+        owner_id = uuid4()
         bg_run = wf_bg._BackgroundRun(user_id=str(uuid4()), stream_protocol="langflow")
         buffer_task = asyncio.create_task(
             wf_bg._buffer_background_run(
                 bg_run=bg_run,
-                flow=SimpleNamespace(id=uuid4(), name="flow"),
+                flow=SimpleNamespace(id=uuid4(), user_id=owner_id, name="flow"),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="background"),
                 job_id=str(uuid4()),
                 current_user=SimpleNamespace(id=uuid4()),
@@ -1301,6 +1942,7 @@ class TestAGUIBackgroundJobStatus:
 
         [payload] = _sse_payloads(tail_frames)
         assert payload == {"event": "cancelled", "data": {"reason": "Workflow run cancelled."}}
+        assert captured["expose_error_details"] is False
 
     async def test_finish_cancelled_background_run_appends_terminal_before_waking_replay(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1312,12 +1954,14 @@ class TestAGUIBackgroundJobStatus:
 
         job_id = str(uuid4())
         started = asyncio.Event()
+        captured: dict = {}
 
         class FakeJobService:
             async def update_job_status(self, *_args, **_kwargs):
                 return None
 
         async def fake_generate_flow_events(**kwargs):
+            captured.update(kwargs)
             kwargs["event_manager"].on_token(data={"id": "m1", "chunk": "partial"})
             started.set()
             await asyncio.Event().wait()
@@ -1329,14 +1973,16 @@ class TestAGUIBackgroundJobStatus:
         monkeypatch.setattr(wf_bg, "get_job_service", lambda: FakeJobService())
         monkeypatch.setattr(wf_bg, "_finalize_job_status", AsyncMock())
         monkeypatch.setattr(wf_exec, "generate_flow_events", fake_generate_flow_events)
+        monkeypatch.setattr(wf_exec, "_queued_trace_link_for", AsyncMock(return_value=None))
         monkeypatch.setattr(wf_bg, "_BACKGROUND_RUNS", {})
 
+        owner_id = uuid4()
         bg_run = wf_bg._BackgroundRun(user_id=str(uuid4()), stream_protocol="agui")
         wf_bg._BACKGROUND_RUNS[job_id] = bg_run
         buffer_task = asyncio.create_task(
             wf_bg._buffer_background_run(
                 bg_run=bg_run,
-                flow=SimpleNamespace(id=uuid4(), name="flow"),
+                flow=SimpleNamespace(id=uuid4(), user_id=owner_id, name="flow"),
                 parsed=ParsedWorkflowRun(flow_id=str(uuid4()), input_value="hi", mode="background"),
                 job_id=job_id,
                 current_user=SimpleNamespace(id=uuid4()),
@@ -1368,6 +2014,7 @@ class TestAGUIBackgroundJobStatus:
             assert tail_payloads[0]["messageId"] == "m1"
             assert tail_payloads[1]["name"] == "langflow.run.cancelled"
             assert tail_payloads[1]["value"]["reason"] == "Workflow run cancelled."
+            assert captured["expose_error_details"] is False
 
             frames_after_fallback = list(bg_run.frames)
             buffer_task.cancel()
@@ -1533,6 +2180,64 @@ class TestAGUIBackgroundJobStatus:
         body = status_resp.json()
         # _agui_body runs under session "thread-1"; before the fix this was null.
         assert body["session_id"] == "thread-1"
+
+    async def test_background_job_replays_without_graph_state(
+        self,
+        client: AsyncClient,
+        created_api_key,
+        chatbot_flow,
+    ):
+        """A background job submitted with the narrowed stream replays narrowed.
+
+        The re-attach adapter is rebuilt from the persisted request, so the flag
+        has to survive the submit round-trip. If it did not, a client that opted
+        out would still receive the node graph on ``GET .../events``.
+        """
+        headers = {"x-api-key": created_api_key.api_key}
+        body_json = _agui_body(chatbot_flow, message="hi", mode="background")
+        body_json["expose_graph_state"] = False
+
+        start = await client.post("api/v2/workflows", json=body_json, headers=headers)
+        assert start.status_code == 200
+        job_id = start.json()["job_id"]
+
+        events = await client.get(f"api/v2/workflows/{job_id}/events", headers=headers)
+        assert events.status_code == 200
+        replayed = events.text
+
+        assert "RUN_FINISHED" in replayed
+        assert "STATE_SNAPSHOT" not in replayed
+        assert "STATE_DELTA" not in replayed
+        assert "STEP_STARTED" not in replayed
+        assert "STEP_FINISHED" not in replayed
+        assert "langflow.event" not in replayed
+
+    async def test_persisted_request_round_trip_keeps_graph_state_flag(self):
+        """The worker re-parse carries the caller's choice, on both values.
+
+        ``submit`` persists the resolved flag, so the worker never re-derives it
+        from the protocol default for a job submitted after this shipped.
+        """
+        from langflow.api.v2.workflow import _parse_persisted_workflow_request
+
+        request = {
+            "flow_id": str(uuid4()),
+            "mode": "background",
+            "stream_protocol": "agui",
+            "input_value": "hi",
+            "expose_graph_state": False,
+        }
+        assert _parse_persisted_workflow_request(request).expose_graph_state is False
+
+        request["expose_graph_state"] = True
+        assert _parse_persisted_workflow_request(request).expose_graph_state is True
+
+        # A row written before the field existed has no choice recorded, so the
+        # protocol default applies, the same as a fresh request would get.
+        del request["expose_graph_state"]
+        assert _parse_persisted_workflow_request(request).expose_graph_state is False
+        request["stream_protocol"] = "langflow"
+        assert _parse_persisted_workflow_request(request).expose_graph_state is True
 
     async def test_message_with_json_shaped_run_error_payload_does_not_fail_job(
         self,
@@ -1967,6 +2672,7 @@ class TestBackgroundFinalizationGuards:
         client: AsyncClient,
         created_api_key,
         chatbot_flow,
+        paused_background_producer,
     ):
         """A stopped run settles on CANCELLED and is not overwritten by completion.
 
@@ -1992,6 +2698,7 @@ class TestBackgroundFinalizationGuards:
         assert start.status_code == 200
         job_id = start.json()["job_id"]
         job_uuid = _UUID(job_id)
+        await asyncio.wait_for(paused_background_producer.wait(), timeout=10)
 
         stop = await client.post(
             "api/v2/workflows/stop",

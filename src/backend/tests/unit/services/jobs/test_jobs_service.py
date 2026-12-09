@@ -35,6 +35,119 @@ async def test_get_jobs_by_flow_id_orders_by_created_timestamp():
 
 
 @pytest.mark.usefixtures("client")
+async def test_create_job_stamps_end_user_in_metadata():
+    """P3: an identified serving run records its end user in job_metadata (no schema change).
+
+    user_id stays the executing SID so re-enqueue/resume can still fetch the SID-owned flow;
+    the end user lives only in job_metadata['end_user_id'] where status/stop/resume isolate on it.
+    """
+    service = JobService()
+    job_id = uuid4()
+    sid = uuid4()
+    await service.create_job(job_id=job_id, flow_id=uuid4(), user_id=sid, end_user_id="alice")
+
+    fetched = await service.get_job_by_job_id(job_id)
+    assert fetched.user_id == sid  # owner column is the SID, not the end user
+    assert (fetched.job_metadata or {}).get("end_user_id") == "alice"
+
+
+@pytest.mark.usefixtures("client")
+async def test_create_job_without_end_user_writes_no_metadata_key():
+    """BC: a non-serving / anonymous / feature-off run stays byte-identical (no metadata)."""
+    service = JobService()
+    job_id = uuid4()
+    await service.create_job(job_id=job_id, flow_id=uuid4(), user_id=uuid4())
+
+    fetched = await service.get_job_by_job_id(job_id)
+    # No end_user_id passed -> job_metadata is not created at all (omit, don't store None).
+    assert fetched.job_metadata is None
+
+
+@pytest.mark.usefixtures("client")
+async def test_end_user_survives_later_metadata_merge():
+    """The end-user stamp must survive submit's later shallow update_job_metadata(request=...)."""
+    service = JobService()
+    job_id = uuid4()
+    await service.create_job(job_id=job_id, flow_id=uuid4(), user_id=uuid4(), end_user_id="alice")
+    await service.update_job_metadata(job_id, {"request": {"input_value": "hi"}})
+
+    fetched = await service.get_job_by_job_id(job_id)
+    meta = fetched.job_metadata or {}
+    assert meta.get("end_user_id") == "alice"  # preserved by the shallow merge
+    assert meta.get("request") == {"input_value": "hi"}
+
+
+@pytest.mark.usefixtures("client")
+async def test_update_job_status_returns_the_written_row():
+    """The status UPDATE returns the row through RETURNING, including the finished timestamp."""
+    service = JobService()
+    job_id = uuid4()
+    await service.create_job(job_id=job_id, flow_id=uuid4(), user_id=uuid4())
+
+    updated = await service.update_job_status(job_id, JobStatus.COMPLETED, finished_timestamp=True)
+
+    assert updated is not None
+    assert updated.job_id == job_id
+    assert updated.status == JobStatus.COMPLETED
+    assert updated.finished_timestamp is not None
+    assert (await service.get_job_by_job_id(job_id)).status == JobStatus.COMPLETED
+
+
+@pytest.mark.usefixtures("client")
+async def test_update_job_status_returns_none_for_missing_job():
+    assert await JobService().update_job_status(uuid4(), JobStatus.FAILED) is None
+
+
+@pytest.mark.usefixtures("client")
+async def test_crud_update_job_status_refreshes_a_job_the_session_holds():
+    """A caller that already loaded the Job sees the new status on that same instance."""
+    from langflow.services.database.models.jobs.crud import update_job_status
+    from langflow.services.database.models.jobs.model import Job
+    from langflow.services.deps import session_scope
+
+    service = JobService()
+    job_id = uuid4()
+    await service.create_job(job_id=job_id, flow_id=uuid4(), user_id=uuid4())
+
+    async with session_scope() as session:
+        held = await session.get(Job, job_id)
+        assert held.status == JobStatus.QUEUED
+        updated = await update_job_status(session, job_id, JobStatus.CANCELLED)
+        assert updated is held
+        assert held.status == JobStatus.CANCELLED
+
+
+@pytest.mark.usefixtures("client")
+async def test_job_created_in_progress_runs_without_the_queued_flip():
+    """A job created IN_PROGRESS runs with no extra status write, and still ends COMPLETED."""
+    from unittest.mock import patch
+
+    from lfx.schema.workflow import JobStatus as WorkflowJobStatus
+
+    service = JobService()
+    job_id = uuid4()
+    # The v2 sync path passes lfx's JobStatus; the row stores the same value.
+    await service.create_job(job_id=job_id, flow_id=uuid4(), user_id=uuid4(), status=WorkflowJobStatus.IN_PROGRESS)
+    assert (await service.get_job_by_job_id(job_id)).status == JobStatus.IN_PROGRESS
+
+    seen: dict = {}
+
+    async def run(**kwargs):
+        seen["kwargs"] = kwargs
+        seen["status"] = (await service.get_job_by_job_id(job_id)).status
+        return "done"
+
+    with patch.object(service, "update_job_status", wraps=service.update_job_status) as update:
+        result = await service.execute_with_status(job_id, run, mark_in_progress=False, value=1)
+        update_calls = [call.args[1] for call in update.await_args_list]
+
+    assert result == "done"
+    assert seen == {"kwargs": {"value": 1}, "status": JobStatus.IN_PROGRESS}
+    assert update_calls == [JobStatus.COMPLETED]
+    assert (await service.get_job_by_job_id(job_id)).status == JobStatus.COMPLETED
+
+
+@pytest.mark.usefixtures("client")
 async def test_set_result_persists_blob():
     service = JobService()
     job_id = uuid4()

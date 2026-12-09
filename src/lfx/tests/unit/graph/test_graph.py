@@ -1,5 +1,7 @@
 import copy
 import json
+import pickle
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,12 +17,38 @@ from lfx.graph.graph.utils import (
 )
 from lfx.graph.vertex.base import Vertex
 from lfx.interface.components import component_cache
-from lfx.utils.flow_validation import CustomComponentValidationError
+from lfx.services.catalog_policy import CatalogPolicySnapshot
+from lfx.utils.flow_validation import CatalogPolicyValidationError, CustomComponentValidationError
 
 # Test cases for the graph module
 
 # now we have three types of graph:
 # BASIC_EXAMPLE_PATH, COMPLEX_EXAMPLE_PATH, OPENAPI_EXAMPLE_PATH
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_from_payload_runs_exported_code_lines(wrapped):
+    flow_path = Path(__file__).parents[2] / "data" / "simple_chat_no_llm.json"
+    flow = json.loads(flow_path.read_text(encoding="utf-8"))
+    for node in flow["data"]["nodes"]:
+        template = node["data"]["node"]["template"]
+        for field in template.values():
+            if isinstance(field, dict) and field.get("type") == "code":
+                field["value"] = field["value"].split("\n")
+        if node["data"]["type"] == "ChatInput":
+            template["input_value"]["value"] = "Exported graph echo"
+        else:
+            output_id = node["id"]
+    payload = flow if wrapped else flow["data"]
+    original = copy.deepcopy(payload)
+
+    graph = Graph.from_payload(payload)
+    results = [result async for result in graph.async_start()]
+
+    assert len(results) == 3
+    assert graph.get_vertex(output_id).built_object["message"].text == "Exported graph echo"
+    assert payload == original
 
 
 @pytest.fixture
@@ -115,6 +143,28 @@ def test_invalid_node_types():
         g.add_nodes_and_edges(graph_data["nodes"], graph_data["edges"])
 
 
+def test_graph_copy_and_pickle_preserve_source_flow_id():
+    graph = Graph()
+    graph.source_flow_id = "source-flow"
+
+    assert copy.deepcopy(graph).source_flow_id == "source-flow"
+    assert pickle.loads(pickle.dumps(graph)).source_flow_id == "source-flow"  # noqa: S301
+
+
+def test_graph_copy_and_pickle_preserve_authorized_legacy_flow_ids():
+    flow_id = "non-colliding-flow-id"
+    graph = Graph.from_payload(
+        {"nodes": [], "edges": []},
+        flow_id=flow_id,
+        authorized_legacy_flow_ids={flow_id},
+    )
+
+    assert graph.authorized_legacy_flow_ids == frozenset({flow_id})
+    assert copy.deepcopy(graph).authorized_legacy_flow_ids == frozenset({flow_id})
+    assert graph.copy_for_run(user_id="caller").authorized_legacy_flow_ids == frozenset({flow_id})
+    assert pickle.loads(pickle.dumps(graph)).authorized_legacy_flow_ids == frozenset({flow_id})  # noqa: S301
+
+
 def test_from_payload_blocks_custom_components_when_disabled(monkeypatch):
     monkeypatch.setattr(
         "lfx.services.deps.get_settings_service",
@@ -125,6 +175,204 @@ def test_from_payload_blocks_custom_components_when_disabled(monkeypatch):
 
     with pytest.raises(CustomComponentValidationError, match="custom components are not allowed"):
         Graph.from_payload(_blocked_custom_flow())
+
+
+@pytest.mark.parametrize(
+    "blocked_key",
+    [
+        "DuckDuckGoSearchComponent",
+        "ext:duckduckgo:DuckDuckGoSearchComponent@official",
+    ],
+)
+def test_from_payload_checks_catalog_policy_before_and_after_extension_migration(monkeypatch, blocked_key):
+    class CountingCatalogPolicyService:
+        def __init__(self):
+            self.snapshot_calls = 0
+
+        @property
+        def snapshot(self):
+            self.snapshot_calls += 1
+            return CatalogPolicySnapshot(blocked_component_keys=frozenset({blocked_key}))
+
+    service = CountingCatalogPolicyService()
+    payload = {
+        "nodes": [
+            {
+                "id": "duck-search",
+                "type": "genericNode",
+                "data": {
+                    "id": "duck-search",
+                    "type": "DuckDuckGoSearchComponent",
+                    "node": {"template": {}},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    monkeypatch.setattr(
+        "lfx.services.deps.get_settings_service",
+        lambda: _settings_service(allow_custom_components=True),
+    )
+    monkeypatch.setattr("lfx.services.deps.get_catalog_policy_service", lambda: service)
+
+    with pytest.raises(CatalogPolicyValidationError, match=blocked_key):
+        Graph.from_payload(payload)
+
+    assert service.snapshot_calls == 1
+
+
+def test_from_payload_checks_canonical_policy_for_nested_legacy_component(monkeypatch):
+    canonical_key = "ext:duckduckgo:DuckDuckGoSearchComponent@official"
+    service = SimpleNamespace(
+        snapshot=CatalogPolicySnapshot(blocked_component_keys=frozenset({canonical_key})),
+    )
+    nested_node = {
+        "id": "duck-search",
+        "type": "genericNode",
+        "data": {
+            "id": "duck-search",
+            "type": "DuckDuckGoSearchComponent",
+            "node": {"template": {}},
+        },
+    }
+    payload = {
+        "nodes": [
+            {
+                "id": "group-1",
+                "type": "genericNode",
+                "data": {
+                    "id": "group-1",
+                    "type": "Group",
+                    "node": {
+                        "template": {},
+                        "flow": {
+                            "data": {
+                                "nodes": [nested_node],
+                                "edges": [],
+                            }
+                        },
+                    },
+                },
+            }
+        ],
+        "edges": [],
+    }
+    monkeypatch.setattr(
+        "lfx.services.deps.get_settings_service",
+        lambda: _settings_service(allow_custom_components=True),
+    )
+    monkeypatch.setattr("lfx.services.deps.get_catalog_policy_service", lambda: service)
+
+    with pytest.raises(CatalogPolicyValidationError, match=canonical_key):
+        Graph.from_payload(payload)
+
+
+def test_from_payload_catalog_policy_preserves_invalid_payload_error_mapping(monkeypatch):
+    service = SimpleNamespace(
+        snapshot=CatalogPolicySnapshot(blocked_component_keys=frozenset({"Agent"})),
+    )
+    monkeypatch.setattr(
+        "lfx.services.deps.get_settings_service",
+        lambda: _settings_service(allow_custom_components=True),
+    )
+    monkeypatch.setattr("lfx.services.deps.get_catalog_policy_service", lambda: service)
+
+    with pytest.raises(ValueError, match="Error while creating graph from payload"):
+        Graph.from_payload({"edges": []})
+
+
+def test_warm_template_defers_constructors_until_user_bound_copy(monkeypatch):
+    """Preloading must not execute components, and run copies bind identity first."""
+    events: list[tuple[str, str | None]] = []
+
+    monkeypatch.setattr(
+        Graph,
+        "_instantiate_components_in_vertices",
+        lambda graph: events.append(("construct", graph.user_id)),
+    )
+
+    template = Graph.from_payload(
+        {"nodes": [], "edges": []},
+        flow_id="flow-id",
+        instantiate_components=False,
+    )
+    assert events == []
+
+    run_graph = template.copy_for_run(
+        user_id="caller-id",
+        before_instantiate=lambda graph: events.append(("prepare", graph.user_id)),
+    )
+
+    assert events == [("prepare", "caller-id"), ("construct", "caller-id")]
+    assert run_graph.user_id == "caller-id"
+    assert template.user_id is None
+
+
+def test_copy_for_run_preserves_grouped_flow_shape(monkeypatch):
+    """Run copies must retain group roots instead of promoting their children."""
+    child = {
+        "id": "child-1",
+        "type": "genericNode",
+        "data": {
+            "id": "child-1",
+            "type": "Generic",
+            "node": {
+                "template": {
+                    "_type": "Generic",
+                    "stream": {"name": "stream", "type": "bool", "value": True, "list": False},
+                },
+                "base_classes": [],
+                "display_name": "Child",
+                "outputs": [],
+            },
+        },
+    }
+    grouped_data = {
+        "nodes": [
+            {
+                "id": "group-1",
+                "type": "genericNode",
+                "data": {
+                    "id": "group-1",
+                    "type": "Group",
+                    "node": {
+                        "template": {},
+                        "flow": {"data": {"nodes": [child], "edges": []}},
+                    },
+                },
+            }
+        ],
+        "edges": [],
+    }
+    monkeypatch.setattr(Graph, "_instantiate_components_in_vertices", lambda _graph: None)
+
+    template = Graph(flow_id="flow-id", instantiate_components=False)
+    template.add_nodes_and_edges(grouped_data["nodes"], grouped_data["edges"])
+    template.requires_extension_event_replay = True
+    run_graph = template.copy_for_run(user_id="caller-id")
+
+    assert run_graph.raw_graph_data == template.raw_graph_data
+    assert run_graph.raw_graph_data is not template.raw_graph_data
+    assert run_graph.top_level_vertices == template.top_level_vertices == [grouped_data["nodes"][0]["id"]]
+    assert {vertex.id: vertex.parent_is_top_level for vertex in run_graph.vertices} == {
+        vertex.id: vertex.parent_is_top_level for vertex in template.vertices
+    }
+    assert any(vertex.parent_is_top_level for vertex in run_graph.vertices)
+    assert run_graph.requires_extension_event_replay is True
+
+
+def test_graph_state_preserves_lazy_template_flag_and_defaults_old_payloads():
+    """Serialized templates keep their mode while old graph payloads stay eager."""
+    template = Graph(instantiate_components=False)
+    state = template.__getstate__()
+    assert state["_instantiate_components_on_initialize"] is False
+
+    old_state = state.copy()
+    old_state.pop("_instantiate_components_on_initialize")
+    restored = Graph.__new__(Graph)
+    restored.__setstate__(old_state)
+
+    assert restored._instantiate_components_on_initialize is True
 
 
 def test_find_last_node(grouped_chat_json_flow):

@@ -15,6 +15,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import CustomResourceShareAction from "@/customization/components/custom-resource-share-action";
 import DeleteConfirmationModal from "@/modals/deleteConfirmationModal";
 import useAlertStore from "@/stores/alertStore";
 import { extractApiErrorMessages } from "@/utils/apiError";
@@ -89,6 +90,7 @@ export function MemoryDetailsHeader({
                   checked={memory.is_active}
                   onCheckedChange={(checked) => handleToggleActive(checked)}
                   aria-label={t("memory.toggleAutoCapture")}
+                  data-testid="memory-activate-switch"
                   className="data-[state=checked]:bg-accent-emerald-foreground"
                 />
               </div>
@@ -199,6 +201,13 @@ export function MemoryDetailsHeader({
           />
         </Button>
 
+        <CustomResourceShareAction
+          resourceId={memory.id}
+          resourceType="knowledge_base"
+          resourceSubtype="memory"
+          resourceName={memory.name}
+        />
+
         <DeleteConfirmationModal
           description={t("memory.deleteDescription", { name: memory.name })}
           onConfirm={(e) => {
@@ -212,6 +221,7 @@ export function MemoryDetailsHeader({
             size="icon"
             disabled={deleteMutation.isPending}
             aria-label="Delete memory"
+            data-testid="memory-delete-button"
           >
             <IconComponent name="Trash2" className="h-4 w-4 text-destructive" />
           </Button>

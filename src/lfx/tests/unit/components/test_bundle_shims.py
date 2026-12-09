@@ -28,6 +28,7 @@ current environment is in.
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import importlib.util
 import sys
@@ -38,9 +39,10 @@ import pytest
 # tests/unit/components/<this file> -> parents[3] = the src/lfx package root.
 COMPONENTS_DIR = Path(__file__).resolve().parents[3] / "src" / "lfx" / "components"
 SHIM_MARKER = "# lfx-bundles-shim"
+RETIRED_SHIMS = {"altk": "ALTKAgentComponent", "chroma": "LocalDBComponent", "vectorstores": "LocalDBComponent"}
 
 # The two install-message shapes the shims are allowed to emit.
-_METAPACKAGE_MSG = "pip install lfx-bundles"
+_METAPACKAGE_MSG = "Install it with: pip install lfx-bundles."
 _PARTNER_MSG_PREFIX = "pip install lfx-"
 
 
@@ -75,6 +77,8 @@ def test_shims_exist() -> None:
 @pytest.mark.parametrize("shim_dir", SHIM_DIRS, ids=lambda p: p.name)
 def test_shim_is_one_file_stub(shim_dir: Path) -> None:
     """Contract #2: a shim dir ships exactly one .py file and no subpackages."""
+    if shim_dir.name in RETIRED_SHIMS:
+        return  # Retirement implementations are covered separately below.
     py_files = list(shim_dir.rglob("*.py"))
     assert py_files == [shim_dir / "__init__.py"], (
         f"{shim_dir.name}: shim dir must contain exactly __init__.py, found {py_files}"
@@ -91,6 +95,8 @@ def test_shim_source_contract(shim_dir: Path) -> None:
     message must name the matching distribution.
     """
     provider = shim_dir.name
+    if provider in RETIRED_SHIMS:
+        return
     # Bundle names are lowercase (BUNDLE_NAME_RE), so a mixed-case in-tree dir
     # (e.g. FAISS, Notion) aliases to its lowercased bundle (faiss, notion).
     # A few dirs are cross-bundle shims: their lone component lives in a
@@ -208,6 +214,55 @@ def test_component_walk_skip_includes_compat_shims() -> None:
     assert "knowledge_bases" in detected
 
 
+@pytest.mark.parametrize(
+    ("shim", "extension_package", "import_style"),
+    [
+        pytest.param(COMPONENTS_DIR / "cassandra" / "__init__.py", "lfx_datastax", "importlib", id="cassandra"),
+        pytest.param(
+            COMPONENTS_DIR / "models_and_agents" / "policies" / "__init__.py",
+            "lfx_toolguard",
+            "importlib",
+            id="policies-helpers",
+        ),
+        pytest.param(
+            COMPONENTS_DIR / "models_and_agents" / "policies_component.py",
+            "lfx_toolguard",
+            "builtin",
+            id="policies-component",
+        ),
+    ],
+)
+def test_compat_shims_preserve_transitive_import_errors(
+    shim: Path,
+    extension_package: str,
+    import_style: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken extension install must not be misreported as an absent extension."""
+    missing_dependency = "extension_runtime_dependency"
+
+    def _raise_transitive_import_error(_name: str):
+        message = f"No module named '{missing_dependency}'"
+        raise ModuleNotFoundError(message, name=missing_dependency)
+
+    if import_style == "importlib":
+        monkeypatch.setattr(importlib, "import_module", _raise_transitive_import_error)
+    else:
+        original_import = builtins.__import__
+
+        def _import_with_transitive_error(name: str, *args, **kwargs):
+            if name.partition(".")[0] == extension_package:
+                _raise_transitive_import_error(name)
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _import_with_transitive_error)
+
+    with pytest.raises(ModuleNotFoundError, match=missing_dependency) as exc_info:
+        _import_file_as(f"synthetic_compat_{shim.parent.name}", shim)
+
+    assert exc_info.value.name == missing_dependency
+
+
 # ---------------------------------------------------------------------------
 # Mechanism tests against a synthetic shim (hermetic)
 # ---------------------------------------------------------------------------
@@ -224,7 +279,7 @@ except ModuleNotFoundError as exc:
     if exc.name is not None and (exc.name == "fake_lfx_target" or exc.name.startswith("fake_lfx_target.")):
         msg = (
             "The 'alpha' components moved to the 'fake-lfx-target' distribution. "
-            "Install it with:  pip install fake-lfx-target"
+            "Install it with: pip install fake-lfx-target"
         )
         raise ModuleNotFoundError(msg, name="fake_lfx_target") from exc
     raise
@@ -311,3 +366,21 @@ def test_real_metapackage_shim_live() -> None:
         with pytest.raises(ModuleNotFoundError, match="pip install lfx-bundles"):
             importlib.import_module("lfx.components.tavily")
         sys.modules.pop("lfx.components.tavily", None)
+
+
+@pytest.mark.parametrize("provider", sorted(RETIRED_SHIMS))
+def test_retired_shim_remains_importable_without_provider_bundle(provider):
+    """Retired imports preserve saved class identities without installing their SDK."""
+    module = importlib.import_module(f"lfx.components.{provider}")
+    class_name = RETIRED_SHIMS[provider]
+    component = getattr(module, class_name)
+    assert component.legacy is True
+    assert component.__name__ == class_name
+    for path in (COMPONENTS_DIR / provider).glob("*.py"):
+        source = path.read_text()
+        assert SHIM_MARKER in (COMPONENTS_DIR / provider / "__init__.py").read_text()
+        assert "import chromadb" not in source
+        assert "import langchain_chroma" not in source
+        assert "from altk " not in source
+        assert "from altk." not in source
+        assert "import altk" not in source

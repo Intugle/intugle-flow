@@ -483,7 +483,7 @@ class OpenDsStarAgentComponent(ToolCallingAgentComponent):
             recursion_limit = max(100, actual_agent.max_steps * 10)
             stream_gen = actual_agent._graph.graph.stream(  # noqa: SLF001
                 agent._build_graph_input(input_text, actual_agent),  # noqa: SLF001
-                config={"recursion_limit": recursion_limit},
+                config={"recursion_limit": recursion_limit, "callbacks": self.get_langchain_callbacks()},
                 stream_mode="values",
             )
 
@@ -881,8 +881,8 @@ class OpenDsStarAgentComponent(ToolCallingAgentComponent):
             from OpenDsStar.agents.ds_star.open_ds_star_agent import OpenDsStarAgent
         except ImportError as e:
             error_msg = (
-                f"Cannot import OpenDsStarAgent. Please ensure OpenDsStar is properly installed.\n"
-                f"Run: uv pip install OpenDsStar\n"
+                "Cannot import OpenDsStarAgent. OpenDsStar requires a separate manual installation.\n"
+                "Run: uv pip install 'OpenDsStar==1.0.26' 'langchain-litellm==0.5.1'\n"
                 f"Error: {e}"
             )
             raise ImportError(error_msg) from e

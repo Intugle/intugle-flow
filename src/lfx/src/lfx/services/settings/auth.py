@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from passlib.context import CryptContext
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,6 +14,7 @@ from lfx.services.settings.constants import (
     MINIMUM_SECRET_KEY_LENGTH,
     SHORT_SECRET_KEY_WARNING,
 )
+from lfx.services.settings.password_hashing import PasswordContext
 from lfx.services.settings.utils import (
     derive_public_key_from_private,
     generate_rsa_key_pair,
@@ -22,6 +22,9 @@ from lfx.services.settings.utils import (
     write_public_key_to_file,
     write_secret_to_file,
 )
+
+ASCII_CONTROL_CHARACTER_LIMIT = 0x20
+ASCII_DELETE_CHARACTER = 0x7F
 
 
 def _warn_if_secret_key_is_short(value: str | SecretStr) -> None:
@@ -63,6 +66,16 @@ class AuthSettings(BaseSettings):
         default=JWTAlgorithm.HS256,
         description="JWT signing algorithm. Use RS256 or RS512 for asymmetric signing (recommended for production).",
     )
+    CACHE_SIGNING_KEY: SecretStr = Field(
+        default=SecretStr(""),
+        description=(
+            "Shared secret used to sign external cache payloads (Redis). Set this to the same value on every "
+            "worker and replica that shares a cache backend; entries signed by one instance are otherwise "
+            "unverifiable by another. When unset, a per-deployment key is generated in CONFIG_DIR, which only "
+            "covers processes that share that directory."
+        ),
+        frozen=False,
+    )
     ACCESS_TOKEN_EXPIRE_SECONDS: int = 60 * 60  # 1 hour
     REFRESH_TOKEN_EXPIRE_SECONDS: int = 60 * 60 * 24 * 7  # 7 days
 
@@ -81,11 +94,14 @@ class AuthSettings(BaseSettings):
     )
 
     AUTO_LOGIN: bool = Field(
-        default=True,  # TODO: Set to False in v2.0
+        default=False,  # TODO: Set the development default to False in v2.0.
         description=(
             "Enable automatic login with a configured or generated bootstrap account. "
             "SECURITY WARNING: This bypasses authentication and should only be used in development environments. "
-            "Set to False in production. This will default to False in v2.0."
+            "Enabled by default on development branches; official release packages and tags default to False. "
+            "Set LANGFLOW_AUTO_LOGIN=false to require authentication. "
+            "Planned to default to False for all installations in v2.0, requiring an explicit "
+            "LANGFLOW_AUTO_LOGIN=true to enable automatic login."
         ),
     )
     """If True, the application will attempt to log in automatically as a super user."""
@@ -94,10 +110,8 @@ class AuthSettings(BaseSettings):
     This will be removed in v2.0"""
 
     WEBHOOK_AUTH_ENABLE: bool = True
-    """If True, webhook endpoints will require API key authentication.
-    If False, webhooks run as flow owner without authentication.
-    Defaults to True for secure-by-default behavior; set to False only in
-    trusted environments where unauthenticated webhook execution is acceptable."""
+    """Deprecated compatibility setting. Webhook endpoints always require API key authentication.
+    False remains accepted in existing configuration but no longer disables authentication."""
 
     ENABLE_SUPERUSER_CLI: bool = Field(
         default=True,
@@ -157,6 +171,11 @@ class AuthSettings(BaseSettings):
         description="Path to SSO configuration file (YAML format). Required when SSO_ENABLED=true.",
     )
     """Path to YAML configuration file for SSO settings. Contains provider-specific configuration."""
+
+    SSO_REDIRECT_URL: str | None = Field(
+        default=None,
+        description="Same-origin relative URL used after SSO authentication. Absolute URLs are rejected.",
+    )
 
     # External trusted-identity settings.
     # Used when an upstream identity layer (proxy, gateway, IdP) issues or
@@ -227,6 +246,17 @@ class AuthSettings(BaseSettings):
         default="name",
         description="JWT claim containing the user's display name.",
     )
+    EXTERNAL_AUTH_GROUP_RECONCILE_INTERVAL_SECONDS: int = Field(
+        default=60,
+        ge=0,
+        description=(
+            "Minimum seconds between external group reconciliations for one unchanged directory state. "
+            "Bearer tokens arrive on every request, and reconciliation writes rows, takes policy locks and "
+            "appends an audit entry, so an unchanged (provider, subject, group set) is only reconciled once "
+            "per interval. A group set that differs from the last reconciled one always reconciles "
+            "immediately. Set to 0 to reconcile on every request."
+        ),
+    )
     EXTERNAL_AUTH_ACCESS_CEILING_ENABLED: bool = Field(
         default=False,
         description=(
@@ -274,9 +304,17 @@ class AuthSettings(BaseSettings):
         description=(
             "Write an AuthzAuditLog row for every authorization decision and share-administration "
             "action. Independent of AUTHZ_ENABLED — set this to True while enforcement is off to "
-            "observe traffic before flipping the AUTHZ_ENABLED flag. Defaults to False because the "
-            "fire-and-forget audit task opens its own DB session per row; on SQLite this can "
-            "contend with concurrent write transactions ('database is locked')."
+            "observe traffic before flipping the AUTHZ_ENABLED flag. The default pipeline is "
+            "best effort and may drop rows under sustained database failure or queue saturation."
+        ),
+    )
+    AUTHZ_AUDIT_DURABLE: bool = Field(
+        default=False,
+        description=(
+            "Require every accepted authorization audit call to wait for its database commit. "
+            "A full queue applies backpressure and persistence failures fail the triggering request "
+            "with a sanitized error. Disabled by default to preserve the non-blocking OSS behavior; "
+            "enable it before using authz_audit_log as a compliance or external-delivery source."
         ),
     )
     AUTHZ_AUDIT_RETENTION_DAYS: int = Field(
@@ -302,7 +340,7 @@ class AuthSettings(BaseSettings):
         ),
     )
 
-    pwd_context: CryptContext = CryptContext(schemes=["bcrypt"], deprecated="auto")
+    pwd_context: PasswordContext = Field(default_factory=PasswordContext)
 
     model_config = SettingsConfigDict(validate_assignment=True, extra="ignore", env_prefix="LANGFLOW_")
 
@@ -357,6 +395,35 @@ class AuthSettings(BaseSettings):
             return "external"
         normalized = str(value).strip()
         return normalized or "external"
+
+    @field_validator("SSO_REDIRECT_URL", mode="before")
+    @classmethod
+    def validate_sso_redirect_url(cls, value):
+        """Allow only same-origin relative URL references."""
+        if value is None:
+            return None
+
+        raw_url = str(value)
+        url = raw_url.strip()
+        if not url:
+            return None
+        if any(
+            ord(character) < ASCII_CONTROL_CHARACTER_LIMIT or ord(character) == ASCII_DELETE_CHARACTER
+            for character in raw_url
+        ):
+            msg = "SSO_REDIRECT_URL must not contain control characters."
+            raise ValueError(msg)
+
+        parsed = urlparse(url)
+        normalized_separators = url.replace("\\", "/")
+        if parsed.scheme or parsed.netloc or normalized_separators.startswith("//"):
+            msg = (
+                "SSO_REDIRECT_URL must be a same-origin relative path; "
+                "absolute and protocol-relative URLs are not allowed."
+            )
+            raise ValueError(msg)
+
+        return url
 
     @field_validator("EXTERNAL_AUTH_JWKS_URL", mode="before")
     @classmethod

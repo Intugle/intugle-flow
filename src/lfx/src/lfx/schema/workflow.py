@@ -226,6 +226,22 @@ class WorkflowRunRequest(BaseModel):
             "values return 422 with the available list. Ignored when mode=sync."
         ),
     )
+    expose_graph_state: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the stream may carry the flow's graph state: the events "
+            "naming every component that will run and carrying each component's "
+            "own output (``STATE_SNAPSHOT``/``STATE_DELTA``, ``STEP_STARTED``/"
+            "``STEP_FINISHED`` and ``langflow.log`` on ``agui``; "
+            "``vertices_sorted``, per-vertex ``build_start``, ``end_vertex`` and "
+            "``log`` on ``langflow``). Unset defaults to ``False`` for ``agui``, "
+            "whose consumers are usually third-party clients, and ``True`` for "
+            "``langflow``, whose passthrough shape existing callers already "
+            "parse. The terminal ``output`` event is the flow's answer and is "
+            "never suppressed. Not accepted by ``/workflows/public``, which "
+            "always forces it off."
+        ),
+    )
     data: dict[str, Any] | None = Field(
         None,
         description=(
@@ -317,14 +333,15 @@ class PublicWorkflowRunRequest(BaseModel):
     The endpoint enforces the additional CVE mitigations that the regular
     endpoint does not need:
 
-    - ``access_type == PUBLIC`` gate (others 403).
+    - Canonical PUBLIC-share or legacy ``access_type == PUBLIC`` direct-link
+      grant (others are hidden as 404).
     - ``virtual_flow_id = uuid5(identifier, flow_id)`` so messages stay
       isolated per visitor.
     - Session string namespaced under the virtual flow id
       (CVE-2026-33017).
     - File-path validation (GHSA-rcjh-r59h-gq37).
-    - Owner impersonation: the run executes under the flow owner's
-      permissions, never the visitor's.
+    - Anonymous principal isolation: execution cannot inherit the flow owner's
+      credentials, variables, files, or knowledge bases.
     """
 
     flow_id: str = Field(..., description="UUID of the public flow to run.")
@@ -337,7 +354,7 @@ class PublicWorkflowRunRequest(BaseModel):
         WorkflowMode.STREAM,
         description=(
             "Always ``stream``. Sync/background modes would widen the public "
-            "attack surface (job polling, owner impersonation persists across "
+            "attack surface (job polling and anonymous work persists across "
             "queue boundaries) so the schema rejects them at the wire."
         ),
     )
@@ -410,6 +427,10 @@ class WorkflowExecutionResponse(BaseModel):
         ),
     )
     errors: list[ErrorDetail] = []
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Non-fatal notices about this run, such as saved component code being replaced by server code.",
+    )
     inputs: dict[str, Any] = {}
     globals: dict[GlobalVarKey, GlobalVarValue] = Field(default_factory=dict)
     outputs: dict[str, ComponentOutput] = {}
@@ -490,26 +511,20 @@ class WorkflowResumeResponse(BaseModel):
     message: str | None = None
 
 
+# FastAPI registers ``model`` in components.schemas and emits oneOf $refs.
+# Inlining model_json_schema() leaves the discriminator mapping pointing at names
+# that are never created, which Redoc cannot resolve.
+WorkflowExecutionResult = Annotated[
+    WorkflowExecutionResponse | WorkflowJobResponse,
+    Field(discriminator="object"),
+]
+
 # OpenAPI response definitions
 WORKFLOW_EXECUTION_RESPONSES = {
     200: {
+        "model": WorkflowExecutionResult,
         "description": "Workflow execution response",
         "content": {
-            "application/json": {
-                "schema": {
-                    "oneOf": [
-                        WorkflowExecutionResponse.model_json_schema(),
-                        WorkflowJobResponse.model_json_schema(),
-                    ],
-                    "discriminator": {
-                        "propertyName": "object",
-                        "mapping": {
-                            "response": "#/components/schemas/WorkflowExecutionResponse",
-                            "job": "#/components/schemas/WorkflowJobResponse",
-                        },
-                    },
-                }
-            },
             "text/event-stream": {
                 "schema": WorkflowStreamEvent.model_json_schema(),
                 "description": "Server-sent events for streaming execution",

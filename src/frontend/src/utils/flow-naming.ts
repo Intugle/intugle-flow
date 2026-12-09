@@ -1,12 +1,26 @@
 import type { FlowType } from "@/types/flow";
-import { addVersionToDuplicates } from "@/utils/reactflowUtils";
+import { addVersionToDuplicates, type NamedFlow } from "@/utils/reactflowUtils";
 
-// Flow names are user-scoped in the backend (`unique_flow_name` on
-// `(user_id, name)`), so client-side dedupe must mirror that rule.
+// Folder scope matches the UI grouping; user scope matches the DB's unique (user_id, name).
 export function getFolderScopedDuplicateName(
   flow: FlowType,
   flows: FlowType[],
-  _folderId?: string | null,
+  folderId?: string | null,
 ): string {
-  return addVersionToDuplicates(flow, flows);
+  const folderScopedFlows = flows.filter((f) => f.folder_id === folderId);
+  return addVersionToDuplicates(flow, folderScopedFlows);
+}
+
+export function getUserScopedDuplicateName(
+  flow: FlowType,
+  flows: NamedFlow[],
+  ownerlessExamples: Pick<FlowType, "id">[] = [],
+): string {
+  const ownerlessExampleIds = new Set(
+    ownerlessExamples.map((example) => example.id),
+  );
+  return addVersionToDuplicates(
+    flow,
+    flows.filter((f) => !ownerlessExampleIds.has(f.id)),
+  );
 }

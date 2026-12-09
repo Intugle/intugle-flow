@@ -63,22 +63,54 @@ describe("FormKeyRender", () => {
     );
   });
 
-  it("calls setExpiresAt with empty string when the active preset is clicked again", async () => {
-    const user = userEvent.setup();
-    const setExpiresAt = jest.fn();
-    const d = new Date();
-    d.setDate(d.getDate() + 7);
-    const activeDate = d.toISOString().split("T")[0];
-    render(
-      <FormKeyRender {...makeProps({ expiresAt: activeDate, setExpiresAt })} />,
-    );
-    await user.click(screen.getByText(PRESET_WEEK));
-    expect(setExpiresAt).toHaveBeenCalledWith("");
-  });
+  it.each(["2026-10-22T00:30:00", "2026-10-22T23:30:00"])(
+    "clears the active local-date preset at %s",
+    async (localTime) => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date(localTime));
+      try {
+        const user = userEvent.setup({
+          advanceTimers: jest.advanceTimersByTime,
+        });
+        const setExpiresAt = jest.fn();
+        render(
+          <FormKeyRender
+            {...makeProps({ expiresAt: "2026-10-29", setExpiresAt })}
+          />,
+        );
+        await user.click(screen.getByText(PRESET_WEEK));
+        expect(setExpiresAt).toHaveBeenCalledWith("");
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it("renders preset buttons even when modalProps is undefined", () => {
     render(<FormKeyRender {...makeProps({ modalProps: undefined })} />);
     expect(screen.getByText(PRESET_WEEK)).toBeInTheDocument();
     expect(screen.getByText(PRESET_YEAR)).toBeInTheDocument();
+  });
+
+  it("describes the name input with the form-level server error", () => {
+    render(
+      <FormKeyRender {...makeProps({ serverError: "Something went wrong" })} />,
+    );
+    const error = screen.getByText("Something went wrong");
+    expect(error).toHaveAttribute("role", "alert");
+    expect(error).toHaveAttribute("id", "api-key-form-error");
+    const input = screen.getByPlaceholderText("Enter key name");
+    // The failure is the create action's, not the field's — described, not
+    // marked invalid.
+    expect(input).toHaveAttribute("aria-describedby", "api-key-form-error");
+    expect(input).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("renders no error wiring without a server error", () => {
+    render(<FormKeyRender {...makeProps()} />);
+    const input = screen.getByPlaceholderText("Enter key name");
+    expect(input).not.toHaveAttribute("aria-invalid");
+    expect(input).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

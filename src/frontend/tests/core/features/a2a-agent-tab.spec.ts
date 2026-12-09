@@ -13,6 +13,7 @@ const readFlow = (name: string) =>
   );
 const ECHO_FLOW = readFlow("echo-agent.json");
 const HUMAN_INPUT_FLOW = readFlow("human-input-agent.json");
+let seededFlowIds: string[] = [];
 
 // Ineligible: a chat input but no chat output, so A2A has no reply channel.
 // Derive it from the echo flow (drop the ChatOutput + edges) instead of
@@ -32,24 +33,25 @@ const INELIGIBLE_FLOW = (() => {
 async function seedFlow(
   page: Page,
   flow: unknown,
-  opts: { flowType: "agent" | "workflow"; published?: boolean },
+  opts: {
+    flowType: "agent" | "workflow";
+    published?: boolean;
+    folderId?: string;
+  },
 ): Promise<string> {
-  return page.evaluate(
-    async ({ flow, opts }) => {
-      const res = await fetch("/api/v1/flows/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(flow as Record<string, unknown>),
-          flow_type: opts.flowType,
-          a2a_enabled: !!opts.published,
-        }),
-      });
-      if (!res.ok) throw new Error(`seed flow failed: ${res.status}`);
-      return (await res.json()).id as string;
+  const res = await page.request.post("/api/v1/flows/", {
+    data: {
+      ...(flow as Record<string, unknown>),
+      name: `${(flow as { name: string }).name} ${crypto.randomUUID()}`,
+      flow_type: opts.flowType,
+      a2a_enabled: !!opts.published,
+      ...(opts.folderId ? { folder_id: opts.folderId } : {}),
     },
-    { flow, opts },
-  );
+  });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  const id = (await res.json()).id as string;
+  seededFlowIds.push(id);
+  return id;
 }
 
 async function openAgentTab(page: Page, flowId: string) {
@@ -65,17 +67,17 @@ async function openAgentTab(page: Page, flowId: string) {
 // If the flow's folder is apikey-gated, the live JSON-RPC endpoint needs an
 // x-api-key. Mint one and paste it; on a public folder the field never shows.
 async function fillTestKeyIfNeeded(page: Page) {
+  // Both fixtures list session_id after the live card and its authentication settings render.
+  await expect(page.getByText("session_id", { exact: true })).toBeVisible({
+    timeout: 30000,
+  });
   const keyField = page.getByTestId("agent-test-apikey");
   if (await keyField.isVisible().catch(() => false)) {
-    const key = await page.evaluate(async () => {
-      const r = await fetch("/api/v1/api_key/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: "a2a-e2e" }),
-      });
-      return (await r.json()).api_key as string;
+    const r = await page.request.post("/api/v1/api_key/", {
+      data: { name: "a2a-e2e" },
     });
-    await keyField.fill(key);
+    expect(r.ok(), await r.text()).toBeTruthy();
+    await keyField.fill((await r.json()).api_key);
   }
 }
 
@@ -85,6 +87,16 @@ async function sendMessage(page: Page, text: string) {
 }
 
 test.describe("A2A Agent tab", () => {
+  test.beforeEach(() => {
+    seededFlowIds = [];
+  });
+  test.afterEach(async ({ page }) => {
+    if (!seededFlowIds.length) return;
+    const response = await page.request.delete("/api/v1/flows/", {
+      data: seededFlowIds,
+    });
+    expect(response.ok(), await response.text()).toBeTruthy();
+  });
   test(
     "shows the tab for every flow and gates serving on chat I/O",
     { tag: ["@release", "@api"] },
@@ -203,6 +215,68 @@ test.describe("A2A Agent tab", () => {
       await expect(transcript.getByText("completed")).toBeVisible({
         timeout: 60000,
       });
+    },
+  );
+
+  test(
+    "A2A Agent component calls a published internal agent and returns its reply",
+    { tag: ["@release", "@api"] },
+    async ({ page }) => {
+      await awaitBootstrapTest(page, { skipModal: true });
+      // Publish the echo agent (returns the caller's message verbatim).
+      const echoId = await seedFlow(page, ECHO_FLOW, {
+        flowType: "agent",
+        published: true,
+      });
+      const echoResponse = await page.request.get(`/api/v1/flows/${echoId}`);
+      expect(echoResponse.ok()).toBeTruthy();
+      const echo = await echoResponse.json();
+      const callerId = await seedFlow(
+        page,
+        { name: "E2E A2A Caller", data: { nodes: [], edges: [] } },
+        { flowType: "workflow", folderId: echo.folder_id },
+      );
+      await page.goto(`/flow/${callerId}`);
+
+      // Add the A2A Agent component on a fresh canvas.
+      await page.getByTestId("sidebar-search-input").click();
+      await page.getByTestId("sidebar-search-input").fill("a2a");
+      const addButton = page
+        .getByRole("button", { name: "Add A2A Agent to canvas" })
+        .last();
+      await expect(addButton).toBeVisible({ timeout: 30_000 });
+      await addButton.click();
+
+      const a2aNode = page.getByRole("application", {
+        name: "A2A Agent node",
+      });
+      await expect(a2aNode).toBeVisible();
+
+      // Internal mode: pick the published echo agent from this project.
+      await a2aNode.getByRole("tab", { name: "Internal" }).click();
+      await a2aNode.getByTestId("dropdown_str_agent_name_selected").click();
+      await page
+        .getByRole("option", { name: echo.name, exact: true })
+        .first()
+        .click({ timeout: 30_000 });
+
+      // Send a known message and run the component; the echo agent replies
+      // with the same text through internal published-flow execution.
+      await a2aNode
+        .getByTestId("textarea_str_input_value")
+        .fill("hello echo agent");
+      await a2aNode
+        .getByRole("button", { name: "Run component", exact: true })
+        .click();
+      const inspect = a2aNode.getByRole("button", {
+        name: "Inspect output",
+        exact: true,
+      });
+      await expect(inspect).toBeEnabled({ timeout: 60_000 });
+      await inspect.click();
+      await expect(
+        page.getByRole("dialog").filter({ hasText: "hello echo agent" }),
+      ).toBeVisible();
     },
   );
 });

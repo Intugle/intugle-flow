@@ -3,10 +3,10 @@ import ForwardedIconComponent from "@/components/common/genericIconComponent";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { useDarkStore } from "@/stores/darkStore";
 import "@/style/ag-theme-shadcn.css"; // Custom CSS applied to the grid
-import type { ColDef } from "ag-grid-community";
+import type { CellKeyDownEvent, ColDef } from "ag-grid-community";
 import type { TableOptionsTypeAPI } from "@/types/api";
 import { suppressAutofillOnElement } from "@/utils/inputAutofill";
-import { cn } from "@/utils/utils";
+import { cn, isTruthyCellValue } from "@/utils/utils";
 import "ag-grid-community/styles/ag-grid.css"; // Mandatory CSS required by the grid
 import "ag-grid-community/styles/ag-theme-quartz.css"; // Optional Theme applied to the grid
 import { AgGridReact, type AgGridReactProps } from "ag-grid-react";
@@ -90,12 +90,9 @@ const TableComponent = forwardRef<
       currentRowValue: any,
     ) => {
       try {
-        // Check if this is a single-toggle column (Vectorize or Identifier)
+        // Vectorize flags are independent; only Identifier is single-toggle.
         const isSingleToggleColumn =
-          colField === "Vectorize" ||
-          colField === "vectorize" ||
-          colField === "Identifier" ||
-          colField === "identifier";
+          colField === "Identifier" || colField === "identifier";
 
         if (!isSingleToggleColumn) return true;
 
@@ -104,25 +101,18 @@ const TableComponent = forwardRef<
           return true;
         }
 
-        // Normalize the current value to boolean
-        const normalizedCurrentValue =
-          currentRowValue === true ||
-          currentRowValue === "true" ||
-          currentRowValue === 1;
-
         // If current row is true, always allow editing (to turn it off)
-        if (normalizedCurrentValue) {
+        if (isTruthyCellValue(currentRowValue)) {
           return true;
         }
 
         // If current row is false, only allow editing if no other row is true
-        const hasAnyTrue = props.rowData.some((row) => {
-          if (!row || typeof row !== "object") return false;
-          const value = row[colField];
-          const normalizedValue =
-            value === true || value === "true" || value === 1;
-          return normalizedValue;
-        });
+        const hasAnyTrue = props.rowData.some(
+          (row) =>
+            !!row &&
+            typeof row === "object" &&
+            isTruthyCellValue(row[colField]),
+        );
 
         return !hasAnyTrue;
       } catch (_error) {
@@ -169,12 +159,9 @@ const TableComponent = forwardRef<
             props.editable.every((field) => typeof field === "string") &&
             (props.editable as Array<string>).includes(newCol.field ?? ""))
         ) {
-          // Special handling for single-toggle columns (Vectorize and Identifier)
+          // Special handling for single-toggle Identifier columns
           const isSingleToggleColumn =
-            newCol.field === "Vectorize" ||
-            newCol.field === "vectorize" ||
-            newCol.field === "Identifier" ||
-            newCol.field === "identifier";
+            newCol.field === "Identifier" || newCol.field === "identifier";
 
           if (isSingleToggleColumn) {
             newCol = {
@@ -226,12 +213,9 @@ const TableComponent = forwardRef<
             }>
           ).find((field) => field.field === newCol.field);
           if (field) {
-            // Special handling for single-toggle columns (Vectorize and Identifier)
+            // Special handling for single-toggle Identifier columns
             const isSingleToggleColumn =
-              newCol.field === "Vectorize" ||
-              newCol.field === "vectorize" ||
-              newCol.field === "Identifier" ||
-              newCol.field === "identifier";
+              newCol.field === "Identifier" || newCol.field === "identifier";
 
             if (isSingleToggleColumn) {
               newCol = {
@@ -285,6 +269,10 @@ const TableComponent = forwardRef<
               newCol = {
                 ...newCol,
                 editable: field.editableCell,
+                cellRendererParams: {
+                  ...newCol.cellRendererParams,
+                  editableCell: field.editableCell,
+                },
                 onCellValueChanged: (e) => field.onUpdate(e),
               };
             }
@@ -423,14 +411,18 @@ const TableComponent = forwardRef<
           const rect = element.getBoundingClientRect();
           return rect.width > 0 && rect.height > 0;
         });
-        const ordered = backwards ? candidates.reverse() : candidates;
+        if (candidates.length === 0) return false;
         const wantedPosition = backwards
           ? Node.DOCUMENT_POSITION_PRECEDING
           : Node.DOCUMENT_POSITION_FOLLOWING;
-        const target = ordered.find((element) =>
-          Boolean(treeGrid.compareDocumentPosition(element) & wantedPosition),
-        );
-        if (!target) return false;
+        // Prefer the next control in tab direction. When the grid is the last
+        // (or first) focusable region on the page — e.g. Knowledge Bases has no
+        // controls after the table — wrap to the other end so focus never
+        // dead-stops on <body> (WCAG 2.1.2).
+        const target =
+          candidates.find((element) =>
+            Boolean(treeGrid.compareDocumentPosition(element) & wantedPosition),
+          ) ?? (backwards ? candidates[candidates.length - 1] : candidates[0]);
         target.focus();
         // AG Grid's focus service restores focus to the last focused cell on the
         // next tick, so re-apply focus once the grid has settled.
@@ -500,10 +492,23 @@ const TableComponent = forwardRef<
       }
       return params.nextCellPosition;
     };
-    const onCellKeyDown = (event) => {
+    const onCellKeyDown = (event: CellKeyDownEvent) => {
+      const keyboardEvent = event.event as KeyboardEvent | undefined;
+      const keyTarget =
+        keyboardEvent?.target instanceof HTMLElement
+          ? keyboardEvent.target
+          : undefined;
+      const isTextModalTriggerActivation =
+        keyTarget?.closest("[data-langflow-text-cell-trigger]") &&
+        (keyboardEvent?.key === "Enter" || keyboardEvent?.key === " ");
+
+      // When Radix restores focus after the dialog closes, focus lands on the
+      // actual trigger button. Let the button's native Enter/Space activation
+      // handle that case; clicking it again here would toggle the dialog twice.
+      if (isTextModalTriggerActivation) return;
+
       props.onCellKeyDown?.(event);
 
-      const keyboardEvent = event.event as KeyboardEvent | undefined;
       if (
         keyboardEvent?.defaultPrevented ||
         (keyboardEvent?.key !== "Enter" && keyboardEvent?.key !== " ")
@@ -511,10 +516,10 @@ const TableComponent = forwardRef<
         return;
       }
 
-      const eventPath =
+      const eventPath: EventTarget[] =
         "eventPath" in event && Array.isArray(event.eventPath)
           ? event.eventPath
-          : keyboardEvent.composedPath();
+          : (keyboardEvent?.composedPath() ?? []);
       const pathElements = eventPath.filter(
         (element): element is HTMLElement => element instanceof HTMLElement,
       );
@@ -525,7 +530,7 @@ const TableComponent = forwardRef<
         (element) => element.getAttribute("role") === "gridcell",
       );
       const targetGridCell =
-        keyboardEvent.target instanceof HTMLElement
+        keyboardEvent?.target instanceof HTMLElement
           ? keyboardEvent.target.closest<HTMLElement>('[role="gridcell"]')
           : undefined;
       const textModalTrigger =
@@ -537,7 +542,7 @@ const TableComponent = forwardRef<
           "[data-langflow-text-cell-trigger]",
         );
 
-      if (!textModalTrigger) return;
+      if (!textModalTrigger || !keyboardEvent) return;
 
       keyboardEvent.preventDefault();
       textModalTrigger.click();
@@ -594,6 +599,19 @@ const TableComponent = forwardRef<
             lastPage: t("table.lastPage"),
             firstPage: t("table.firstPage"),
             previousPage: t("table.previousPage"),
+            pageSizeSelectorLabel: t("table.pageSizeSelectorLabel"),
+            // Screen-reader text AG Grid otherwise reads in English.
+            ariaPageSizeSelectorLabel: t("table.ariaPageSizeSelectorLabel"),
+            ariaHeaderSelection: t("table.ariaHeaderSelection"),
+            ariaRowToggleSelection: t("table.ariaRowToggleSelection"),
+            ariaRowSelectAll: t("table.ariaRowSelectAll"),
+            ariaRowSelectionDisabled: t("table.ariaRowSelectionDisabled"),
+            ariaChecked: t("table.ariaChecked"),
+            ariaUnchecked: t("table.ariaUnchecked"),
+            ariaIndeterminate: t("table.ariaIndeterminate"),
+            ariaSortableColumn: t("table.ariaSortableColumn"),
+            ariaMenuColumn: t("table.ariaMenuColumn"),
+            ariaFilterColumn: t("table.ariaFilterColumn"),
           }}
           defaultColDef={{
             minWidth: 100,
@@ -627,16 +645,30 @@ const TableComponent = forwardRef<
             scheduleGridAccessibilityPatch();
             props.onPaginationChanged?.(event);
           }}
+          // Row virtualization recycles the row that owns the roving tab stop
+          // out of the DOM once the user scrolls past it, and nothing puts the
+          // tab stop back — the grid then has no tabbable row at all and cannot
+          // be entered from the keyboard (IBM `aria_child_tabbable`, WCAG
+          // 2.1.1). `viewportChanged` fires whenever the rendered row window
+          // moves, `modelUpdated` covers the re-renders that sorting, filtering
+          // and data changes trigger. The patch is rAF-debounced, so the scroll
+          // path stays cheap.
+          onViewportChanged={(event) => {
+            scheduleGridAccessibilityPatch();
+            props.onViewportChanged?.(event);
+          }}
+          onModelUpdated={(event) => {
+            scheduleGridAccessibilityPatch();
+            props.onModelUpdated?.(event);
+          }}
           onColumnMoved={onColumnMoved}
           onCellEditingStarted={onCellEditingStarted}
           onCellKeyDown={onCellKeyDown}
           onCellValueChanged={
             props.onCellValueChanged
               ? (e) => {
-                  // Handle single-toggle column changes (Vectorize and Identifier) to refresh grid editability
+                  // Refresh grid editability after single-toggle Identifier changes
                   const isSingleToggleField =
-                    e.colDef.field === "Vectorize" ||
-                    e.colDef.field === "vectorize" ||
                     e.colDef.field === "Identifier" ||
                     e.colDef.field === "identifier";
 
@@ -659,10 +691,7 @@ const TableComponent = forwardRef<
                           ?.filter((col) => {
                             const field = col.getColDef().field;
                             return (
-                              field === "Vectorize" ||
-                              field === "vectorize" ||
-                              field === "Identifier" ||
-                              field === "identifier"
+                              field === "Identifier" || field === "identifier"
                             );
                           });
                         if (

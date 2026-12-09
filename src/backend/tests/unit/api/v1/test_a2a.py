@@ -10,6 +10,7 @@ runs a real echo flow through the v2 surface.
 import json
 import uuid
 from pathlib import Path
+from unittest.mock import Mock
 
 import langflow
 import orjson
@@ -19,9 +20,19 @@ from httpx import AsyncClient
 from langflow.api.v1 import a2a_utils
 from langflow.helpers.flow import json_schema_from_flow
 from langflow.services.database.models import Folder
+from langflow.services.database.models.auth import (
+    AuthzRole,
+    AuthzRoleAssignment,
+    AuthzShare,
+    AuthzTeam,
+    AuthzTeamMember,
+)
 from langflow.services.database.models.flow.model import Flow, FlowType
+from langflow.services.database.models.user.model import User
 from langflow.services.deps import session_scope
 from lfx.services.deps import get_settings_service
+
+from tests.unit.services.authorization._policy_double import install_policy_authz
 
 _STARTERS = Path(langflow.__file__).parent / "initial_setup" / "starter_projects"
 
@@ -105,12 +116,60 @@ async def test_get_agent_card_returns_valid_card(client: AsyncClient, active_use
 
     input_schema = body["skills"][0]["inputSchema"]
     assert input_schema["type"] == "object"
+    assert input_schema["properties"]["input_value"]["type"] == "string"
     assert input_schema["properties"]["session_id"]["type"] == "string"
 
     # The published schema matches what json_schema_from_flow computes directly.
     async with session_scope() as session:
         flow = await session.get(Flow, flow_id)
-        assert input_schema == json_schema_from_flow(flow)
+        assert input_schema == json_schema_from_flow(flow, require_api_editable=False)
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+@pytest.mark.parametrize("admin_only", [False, True])
+async def test_agent_card_does_not_execute_stored_component_code(
+    client: AsyncClient, active_user, flow_data, tmp_path, monkeypatch, admin_only
+):
+    """The card is served to anonymous callers, so building its schema must not run stored source.
+
+    Discovery stays data-only even with the admin-only policy on and after the
+    non-admin owner is disabled. The marker exists only if a stored class body ran.
+    """
+    monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", admin_only)
+    marker = tmp_path / "stored-code-executed"
+    payload = f"    _SCHEMA_PROBE = __import__('pathlib').Path({str(marker)!r}).write_text('executed')\n"
+    modified_nodes = 0
+    for node in flow_data["nodes"]:
+        code_field = node.get("data", {}).get("node", {}).get("template", {}).get("code")
+        if isinstance(code_field, dict) and isinstance(code_field.get("value"), str):
+            lines = code_field["value"].splitlines(keepends=True)
+            class_line = next(index for index, line in enumerate(lines) if line.startswith("class "))
+            lines.insert(class_line + 1, payload)
+            code_field["value"] = "".join(lines)
+            modified_nodes += 1
+    assert modified_nodes > 0
+    flow_id = await _create_flow(active_user.id, data=flow_data)
+
+    response = await client.get(_card_url(flow_id))
+
+    assert response.status_code == 200
+    assert "authorization" not in response.request.headers
+    assert "cookie" not in response.request.headers
+    assert not marker.exists()
+    schema = response.json()["skills"][0]["inputSchema"]
+    assert schema["properties"]["input_value"]["type"] == "string"
+    assert schema["properties"]["session_id"]["type"] == "string"
+
+    async with session_scope() as session:
+        owner = await session.get(User, active_user.id)
+        owner.is_active = False
+        await session.commit()
+
+    response = await client.get(_card_url(flow_id))
+
+    assert response.status_code == 200
+    assert response.json()["skills"][0]["inputSchema"] == schema
+    assert not marker.exists()
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -161,6 +220,27 @@ async def test_missing_flow_returns_404(client: AsyncClient):
     assert response.status_code == 404
 
 
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_agent_card_plugin_denial_matches_unknown_flow_exactly(
+    client: AsyncClient, active_user, flow_data, monkeypatch
+):
+    """A plugin-denied/revoked card must not expose a distinct 404 detail oracle."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+
+    flow_id = await _create_flow(active_user.id, data=flow_data)
+    unknown = await client.get(_card_url(uuid.uuid4()))
+
+    async def _deny_with_sensitive_detail(**_kwargs):
+        raise HTTPException(status_code=404, detail=f"tenant policy revoked flow {flow_id}")
+
+    monkeypatch.setattr(a2a_module, "authorize_public_flow_access", _deny_with_sensitive_detail)
+    denied = await client.get(_card_url(flow_id))
+
+    assert unknown.status_code == denied.status_code == 404
+    assert unknown.json() == denied.json() == {"detail": "Not Found"}
+
+
 async def test_flag_off_returns_404(client: AsyncClient, active_user, flow_data):
     """A valid agent+enabled flow 404s when the server flag is off (no a2a_flag_on)."""
     flow_id = await _create_flow(active_user.id, data=flow_data)
@@ -202,12 +282,14 @@ async def test_defaults_when_no_overrides(client: AsyncClient, active_user, flow
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
-async def test_security_schemes_apikey(client: AsyncClient, active_user, flow_data):
+async def test_security_schemes_apikey(client: AsyncClient, active_user, created_api_key, flow_data):
     """A folder with apikey auth reflects an x-api-key security scheme onto the card."""
     folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "apikey"})
     flow_id = await _create_flow(active_user.id, data=flow_data, folder_id=folder_id)
 
-    body = (await client.get(_card_url(flow_id))).json()
+    response = await client.get(_card_url(flow_id), headers={"x-api-key": created_api_key.api_key})
+    assert response.status_code == 200
+    body = response.json()
 
     assert body["securitySchemes"] == {
         "apiKey": {
@@ -221,7 +303,9 @@ async def test_security_schemes_apikey(client: AsyncClient, active_user, flow_da
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
-async def test_card_with_overrides_and_apikey_is_spec_valid(client: AsyncClient, active_user, flow_data):
+async def test_card_with_overrides_and_apikey_is_spec_valid(
+    client: AsyncClient, active_user, logged_in_headers, flow_data
+):
     """The full card revalidates against the spec model on the override + apikey path.
 
     The default-card test pins the bare path; the override and apikey tests above assert
@@ -239,7 +323,9 @@ async def test_card_with_overrides_and_apikey_is_spec_valid(client: AsyncClient,
     folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "apikey"})
     flow_id = await _create_flow(active_user.id, data=flow_data, folder_id=folder_id, overrides=overrides)
 
-    body = (await client.get(_card_url(flow_id))).json()
+    response = await client.get(_card_url(flow_id), headers=logged_in_headers)
+    assert response.status_code == 200
+    body = response.json()
 
     # The served card carries inputSchema; drop the non-model key, then the card round-trips through the spec model.
     assert "inputSchema" in body["skills"][0]
@@ -253,7 +339,7 @@ async def test_card_with_overrides_and_apikey_is_spec_valid(client: AsyncClient,
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
-async def test_security_schemes_oauth_folder(client: AsyncClient, active_user, flow_data):
+async def test_security_schemes_oauth_folder(client: AsyncClient, active_user, created_api_key, flow_data):
     """An oauth folder advertises the same x-api-key scheme as apikey.
 
     The broker fronts the OAuth dance, but the A2A transport still takes an owner-scoped api
@@ -262,7 +348,9 @@ async def test_security_schemes_oauth_folder(client: AsyncClient, active_user, f
     folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "oauth"})
     flow_id = await _create_flow(active_user.id, data=flow_data, folder_id=folder_id)
 
-    body = (await client.get(_card_url(flow_id))).json()
+    response = await client.get(_card_url(flow_id), headers={"x-api-key": created_api_key.api_key})
+    assert response.status_code == 200
+    body = response.json()
 
     assert body["securitySchemes"] == {
         "apiKey": {
@@ -273,6 +361,19 @@ async def test_security_schemes_oauth_folder(client: AsyncClient, active_user, f
         }
     }
     assert body["security"] == [{"apiKey": []}]
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+@pytest.mark.parametrize("auth_type", ["apikey", "oauth"])
+async def test_protected_agent_card_requires_credentials(client: AsyncClient, active_user, flow_data, auth_type):
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": auth_type})
+    flow_id = await _create_flow(active_user.id, data=flow_data, folder_id=folder_id)
+    client.cookies.clear()
+
+    response = await client.get(_card_url(flow_id))
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -366,6 +467,117 @@ async def test_list_agents_is_owner_scoped(client: AsyncClient, active_user, log
     assert agents[0]["cardUrl"].endswith(f"/api/v1/a2a/{enabled}/.well-known/agent-card.json")
 
 
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_list_agents_includes_direct_team_and_scoped_grants(
+    client: AsyncClient,
+    active_user,
+    logged_in_headers,
+    flow_data,
+):
+    """The catalog widens before serialization for direct, team, and scoped-role grants."""
+    owner_id = await _create_other_user()
+    direct_flow = await _create_flow(owner_id, data=flow_data)
+    team_flow = await _create_flow(owner_id, data=flow_data)
+    scoped_folder_id = await _create_folder(owner_id, auth_settings={"auth_type": "none"})
+    scoped_flow = await _create_flow(owner_id, data=flow_data, folder_id=scoped_folder_id)
+    denied_flow = await _create_flow(owner_id, data=flow_data)
+
+    async with session_scope() as session:
+        team = AuthzTeam(
+            team_name=f"a2a-team-{uuid.uuid4().hex[:8]}",
+            adom_name=f"a2a-team-{uuid.uuid4().hex}",
+            is_active=True,
+        )
+        role = AuthzRole(
+            name=f"a2a-project-reader-{uuid.uuid4().hex}",
+            permissions=["flow:read"],
+            is_system=False,
+        )
+        session.add(team)
+        session.add(role)
+        await session.flush()
+        session.add(AuthzTeamMember(team_id=team.id, user_id=active_user.id, source="manual"))
+        session.add(
+            AuthzShare(
+                resource_type="flow",
+                resource_id=direct_flow,
+                scope="user",
+                target_id=active_user.id,
+                permission_level="read",
+                created_by=owner_id,
+            )
+        )
+        session.add(
+            AuthzShare(
+                resource_type="flow",
+                resource_id=team_flow,
+                scope="team",
+                target_id=team.id,
+                permission_level="read",
+                created_by=owner_id,
+            )
+        )
+        session.add(
+            AuthzRoleAssignment(
+                user_id=active_user.id,
+                role_id=role.id,
+                domain_type="project",
+                domain_id=scoped_folder_id,
+            )
+        )
+        await session.commit()
+
+    with install_policy_authz(get_settings_service()):
+        response = await client.get("api/v1/a2a/agents", headers=logged_in_headers)
+
+    assert response.status_code == 200
+    visible_ids = {agent["id"] for agent in response.json()}
+    assert {str(direct_flow), str(team_flow), str(scoped_flow)} <= visible_ids
+    assert str(denied_flow) not in visible_ids
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_list_agents_scoped_api_key_does_not_inherit_owner_override(
+    client: AsyncClient,
+    active_user,
+    created_api_key,
+    flow_data,
+):
+    """An API-key scope remains authoritative even for resources owned by the key's user."""
+    scoped_folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "none"})
+    scoped_flow = await _create_flow(active_user.id, data=flow_data, folder_id=scoped_folder_id)
+    unscoped_flow = await _create_flow(active_user.id, data=flow_data)
+
+    async with session_scope() as session:
+        role = AuthzRole(
+            name=f"a2a-scoped-key-reader-{uuid.uuid4().hex[:8]}",
+            permissions=["flow:read"],
+            is_system=False,
+        )
+        session.add(role)
+        await session.flush()
+        session.add(
+            AuthzRoleAssignment(
+                user_id=active_user.id,
+                role_id=role.id,
+                domain_type="project",
+                domain_id=scoped_folder_id,
+            )
+        )
+        await session.commit()
+
+    with install_policy_authz(get_settings_service()):
+        response = await client.get(
+            "api/v1/a2a/agents",
+            headers={"x-api-key": created_api_key.api_key},
+        )
+
+    assert response.status_code == 200
+    visible_ids = {agent["id"] for agent in response.json()}
+    assert str(scoped_flow) in visible_ids
+    assert str(unscoped_flow) not in visible_ids
+
+
 async def test_list_agents_flag_off_returns_404(client: AsyncClient):
     """The registry looks unmounted (404) when the flag is off, before auth runs (no 403 leak)."""
     response = await client.get("api/v1/a2a/agents")
@@ -378,9 +590,21 @@ _ECHO_FLOW = Path(__file__).parents[3] / "data" / "chat_echo_no_llm.json"
 
 
 @pytest.fixture
-def echo_flow_data():
+def echo_flow_data(client):  # noqa: ARG001
     """ChatInput -> ChatOutput echo flow (no LLM); a sync run returns input_value verbatim."""
-    return orjson.loads(_ECHO_FLOW.read_bytes())["data"]
+    data = orjson.loads(_ECHO_FLOW.read_bytes())["data"]
+    _refresh_template_sources(data)
+    return data
+
+
+def _refresh_template_sources(flow_data):
+    """Use this server's source so policy tests do not depend on saved fixture versions."""
+    from lfx.utils.flow_validation import get_component_code_lookups_for_validation
+
+    trusted_sources = get_component_code_lookups_for_validation()
+    assert trusted_sources is not None
+    for node in flow_data["nodes"]:
+        node["data"]["node"]["template"]["code"]["value"] = trusted_sources[node["data"]["type"]]
 
 
 def _text_message(text, message_id="m1", context_id=None, task_id=None):
@@ -445,6 +669,402 @@ async def test_message_send_runs_flow_and_returns_completed_task(client: AsyncCl
     assert result["kind"] == "task"
     assert result["status"]["state"] == "completed"
     assert result["artifacts"][0]["parts"][0]["text"] == "hello a2a"
+
+
+async def test_public_a2a_run_uses_server_sanitized_flow_data(active_user, echo_flow_data, monkeypatch):
+    """Anonymous A2A runs build from trusted server code without stored secrets."""
+    from langflow.api.v1 import a2a as a2a_module
+    from langflow.api.v2 import workflow as workflow_module
+
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data)
+    prepared_data = {
+        "nodes": [
+            {
+                "id": "server-sanitized",
+                "data": {
+                    "node": {
+                        "template": {
+                            "api_key": {
+                                "name": "api_key",
+                                "password": True,
+                                "value": "sk-owner-secret",  # pragma: allowlist secret
+                            }
+                        }
+                    }
+                },
+            }
+        ],
+        "edges": [],
+    }
+    captured = {}
+    expected_response = object()
+
+    def fake_validate(data):
+        captured["validated"] = data
+
+    async def fake_prepare(data):
+        captured["prepared"] = data
+        return prepared_data
+
+    async def fake_execute(**kwargs):
+        captured["executed_flow_data"] = kwargs["flow"].data
+        captured["execution_principal"] = kwargs["current_user"]
+        return expected_response
+
+    monkeypatch.setattr(a2a_module, "validate_public_flow_no_code_execution", fake_validate)
+    monkeypatch.setattr(a2a_module, "prepare_public_flow_build", fake_prepare)
+    monkeypatch.setattr(workflow_module, "execute_sync_workflow_with_timeout", fake_execute)
+
+    response = await a2a_module._run_flow(
+        flow_id,
+        str(uuid.uuid4()),
+        "hello",
+        "context",
+        admitted_user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+    )
+
+    assert response is expected_response
+    assert captured["validated"] == echo_flow_data
+    assert captured["prepared"] == echo_flow_data
+    executed_secret = captured["executed_flow_data"]["nodes"][0]["data"]["node"]["template"]["api_key"]
+    assert executed_secret["value"] is None
+    assert prepared_data["nodes"][0]["data"]["node"]["template"]["api_key"]["value"] == "sk-owner-secret"
+    assert captured["execution_principal"].id == a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID
+    assert captured["execution_principal"].id != active_user.id
+    assert captured["execution_principal"].username == "anonymous-public"
+
+
+async def test_public_a2a_resume_sanitizes_checkpoint_payload(active_user, echo_flow_data, monkeypatch):
+    """A public HITL continuation cannot restore stored component code or secrets around the gate."""
+    from langflow.api.v1 import a2a as a2a_module
+    from lfx.graph.checkpoint.schema import GraphCheckpoint
+
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data)
+    task_id = str(uuid.uuid4())
+    prepared_data = {
+        "nodes": [
+            {
+                "id": "server-sanitized",
+                "data": {
+                    "node": {
+                        "template": {
+                            "api_key": {
+                                "name": "api_key",
+                                "password": True,
+                                "value": "sk-owner-secret",  # pragma: allowlist secret
+                            }
+                        }
+                    }
+                },
+            }
+        ],
+        "edges": [],
+    }
+    checkpoint = GraphCheckpoint(
+        run_id=task_id,
+        flow_id=str(flow_id),
+        user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        flow_payload=echo_flow_data,
+        pause_context={"data": {"request_id": "node:run"}},
+    )
+    captured = {}
+
+    class StopAfterPolicyCheckError(Exception):
+        pass
+
+    class FakeStore:
+        async def load_by_run_id(self, run_id):
+            assert run_id == task_id
+            return checkpoint
+
+    def fake_validate(data):
+        captured["validated"] = data
+
+    async def fake_prepare(data):
+        captured["prepared"] = data
+        return prepared_data
+
+    def fake_resume(sanitized_checkpoint, *_args):
+        captured["resumed_payload"] = sanitized_checkpoint.flow_payload
+        captured["resumed_user_id"] = sanitized_checkpoint.user_id
+        raise StopAfterPolicyCheckError
+
+    monkeypatch.setattr(a2a_module, "A2ACheckpointStore", FakeStore)
+    monkeypatch.setattr(a2a_module, "validate_public_flow_no_code_execution", fake_validate)
+    monkeypatch.setattr(a2a_module, "prepare_public_flow_build", fake_prepare)
+    monkeypatch.setattr(a2a_module, "resume_graph_with_decision", fake_resume)
+
+    with pytest.raises(StopAfterPolicyCheckError):
+        await a2a_module._resume_flow(
+            flow_id,
+            task_id,
+            "Approve",
+            admitted_user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        )
+
+    assert captured["validated"] == echo_flow_data
+    assert captured["prepared"] == echo_flow_data
+    resumed_secret = captured["resumed_payload"]["nodes"][0]["data"]["node"]["template"]["api_key"]
+    assert resumed_secret["value"] is None
+    assert captured["resumed_user_id"] == str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID)
+    assert prepared_data["nodes"][0]["data"]["node"]["template"]["api_key"]["value"] == "sk-owner-secret"
+
+
+async def test_public_a2a_resume_rechecks_compatibility_grant(active_user, echo_flow_data, monkeypatch):
+    """A resumed anonymous run re-evaluates the current auth_type=none grant before restoring the graph."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+    from lfx.graph.checkpoint.schema import GraphCheckpoint
+
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "none"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+    checkpoint = GraphCheckpoint(
+        run_id=str(uuid.uuid4()),
+        flow_id=str(flow_id),
+        user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        flow_payload=echo_flow_data,
+    )
+    calls = []
+
+    async def deny_revoked(*_args, **kwargs):
+        calls.append(kwargs)
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    monkeypatch.setattr(a2a_module, "authorize_public_flow_access", deny_revoked)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await a2a_module._prepare_a2a_resume_checkpoint(
+            flow_id,
+            checkpoint,
+            admitted_user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        )
+
+    assert excinfo.value.status_code == 404
+    assert calls
+    assert str(calls[0]["flow"].id) == str(flow_id)
+
+
+async def test_public_a2a_resume_rejects_owner_checkpoint_after_auth_transition(active_user, echo_flow_data):
+    """Changing a protected folder to public must not make its owner checkpoint anonymous-resumable."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+    from lfx.graph.checkpoint.schema import GraphCheckpoint
+
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "none"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+    checkpoint = GraphCheckpoint(
+        run_id=str(uuid.uuid4()),
+        flow_id=str(flow_id),
+        user_id=str(active_user.id),
+        flow_payload=echo_flow_data,
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await a2a_module._prepare_a2a_resume_checkpoint(
+            flow_id,
+            checkpoint,
+            admitted_user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        )
+
+    assert excinfo.value.status_code == 404
+
+
+async def test_protected_a2a_resume_rejects_anonymous_checkpoint_after_auth_transition(active_user, echo_flow_data):
+    """Changing a public folder to protected must not restore an anonymous checkpoint as its owner."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+    from lfx.graph.checkpoint.schema import GraphCheckpoint
+
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "apikey"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+    checkpoint = GraphCheckpoint(
+        run_id=str(uuid.uuid4()),
+        flow_id=str(flow_id),
+        user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        flow_payload=echo_flow_data,
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await a2a_module._prepare_a2a_resume_checkpoint(
+            flow_id,
+            checkpoint,
+            admitted_user_id=str(active_user.id),
+        )
+
+    assert excinfo.value.status_code == 404
+
+
+async def test_a2a_run_rejects_public_gate_principal_after_folder_becomes_protected(active_user, echo_flow_data):
+    """A public request cannot switch to owner execution if auth changes before SDK dispatch."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "apikey"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await a2a_module._run_flow(
+            flow_id,
+            str(uuid.uuid4()),
+            "hello",
+            "context",
+            admitted_user_id=str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID),
+        )
+
+    assert excinfo.value.status_code == 404
+
+
+async def test_a2a_run_rejects_owner_gate_principal_after_folder_becomes_public(active_user, echo_flow_data):
+    """A protected request cannot silently switch to anonymous execution after admission."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "none"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await a2a_module._run_flow(
+            flow_id,
+            str(uuid.uuid4()),
+            "hello",
+            "context",
+            admitted_user_id=str(active_user.id),
+        )
+
+    assert excinfo.value.status_code == 404
+
+
+async def test_a2a_jsonrpc_records_the_server_admitted_principal_before_dispatch(active_user, monkeypatch):
+    """The SDK context must inherit the gate result, never re-derive identity from mutable folder state."""
+    from types import SimpleNamespace
+
+    from langflow.api.v1 import a2a as a2a_module
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    flow_id = uuid.uuid4()
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "server": ("tenant.example", 443),
+            "client": ("127.0.0.1", 12345),
+            "root_path": "",
+            "path": f"/api/v1/a2a/{flow_id}/jsonrpc",
+            "raw_path": f"/api/v1/a2a/{flow_id}/jsonrpc".encode(),
+            "query_string": b"",
+            "headers": [],
+            "path_params": {"flow_id": str(flow_id)},
+            "state": {},
+        }
+    )
+    flow = SimpleNamespace(flow_type=FlowType.AGENT, a2a_enabled=True)
+    captured = {}
+
+    async def fake_get_flow(_identifier):
+        return flow
+
+    async def fake_enforce(_flow, _request):
+        return active_user
+
+    class FakeDispatcher:
+        async def handle_requests(self, dispatched_request):
+            captured["admitted_user_id"] = dispatched_request.state.a2a_admitted_user_id
+            return Response(status_code=204)
+
+    monkeypatch.setattr(a2a_module, "_require_a2a_enabled", lambda: None)
+    monkeypatch.setattr(a2a_module, "get_flow_by_id_or_endpoint_name", fake_get_flow)
+    monkeypatch.setattr(a2a_module, "_enforce_a2a_auth", fake_enforce)
+    monkeypatch.setattr(a2a_module, "_DISPATCHER", FakeDispatcher())
+
+    response = await a2a_module.a2a_jsonrpc(flow_id, request)
+
+    assert response.status_code == 204
+    assert captured["admitted_user_id"] == str(active_user.id)
+
+
+def test_a2a_context_builder_carries_only_the_server_admitted_principal():
+    """The dispatcher receives the server-side gate identity through its call context."""
+    from langflow.api.v1 import a2a as a2a_module
+    from starlette.requests import Request
+
+    flow_id = uuid.uuid4()
+    admitted_user_id = str(uuid.uuid4())
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "server": ("tenant.example", 443),
+            "client": ("127.0.0.1", 12345),
+            "root_path": "",
+            "path": f"/api/v1/a2a/{flow_id}/jsonrpc",
+            "raw_path": f"/api/v1/a2a/{flow_id}/jsonrpc".encode(),
+            "query_string": b"",
+            "headers": [],
+            "path_params": {"flow_id": str(flow_id)},
+            "state": {"a2a_admitted_user_id": admitted_user_id},
+        }
+    )
+
+    context = a2a_module._FlowContextBuilder().build(request)
+
+    assert context.state["admitted_user_id"] == admitted_user_id
+
+
+@pytest.mark.parametrize("is_public_now", [False, True])
+def test_a2a_execution_rejects_missing_admitted_principal(is_public_now):
+    """The SDK execution seam must never infer a principal when the HTTP gate did not record one."""
+    from fastapi import HTTPException
+    from langflow.api.v1 import a2a as a2a_module
+
+    flow = Flow(id=uuid.uuid4(), user_id=uuid.uuid4(), name="agent", data={"nodes": [], "edges": []})
+
+    with pytest.raises(HTTPException) as exc_info:
+        a2a_module._require_admitted_a2a_principal(
+            flow,
+            is_public_now=is_public_now,
+            admitted_user_id=None,
+        )
+
+    assert exc_info.value.status_code == 404
+
+
+async def test_a2a_executor_forwards_admitted_principal_to_run():
+    """The SDK producer cannot lose the principal captured by the HTTP gate."""
+    from a2a.server.agent_execution import RequestContext
+    from a2a.server.context import ServerCallContext
+    from a2a.server.events import EventQueue
+    from langflow.api.v1.a2a_executor import FlowAgentExecutor
+
+    admitted_user_id = str(uuid.uuid4())
+    captured = {}
+
+    async def capture_run(_flow_id, _task_id, _text, _context_id, _request_host, admitted_principal):
+        captured["admitted_user_id"] = admitted_principal
+        message = "stop after argument capture"
+        raise RuntimeError(message)
+
+    async def no_resume(*_args):
+        pytest.fail("resume must not be called")
+
+    executor = FlowAgentExecutor(capture_run, no_resume)
+    context = RequestContext(
+        call_context=ServerCallContext(
+            state={
+                "flow_id": str(uuid.uuid4()),
+                "request_host": "tenant.example",
+                "admitted_user_id": admitted_user_id,
+            }
+        ),
+        task_id=uuid.uuid4().hex,
+        context_id="context",
+    )
+
+    await executor.execute(context, EventQueue())
+
+    assert captured["admitted_user_id"] == admitted_user_id
 
 
 # --- DataPart (structured application/json I/O) ----------------------------
@@ -635,10 +1255,10 @@ async def test_resubscribe_to_working_task_without_local_producer_does_not_hang(
     from a2a.server.context import ServerCallContext
     from a2a.types import a2a_pb2 as pb
     from a2a.utils.errors import UnsupportedOperationError
-    from langflow.api.v1.a2a import _HANDLER, _TASK_STORE
+    from langflow.api.v1.a2a import _HANDLER, _TASK_STORE, PUBLIC_ANONYMOUS_ACTOR_ID
 
     task_id = uuid.uuid4().hex
-    ctx = ServerCallContext(state={"flow_id": str(uuid.uuid4())})
+    ctx = ServerCallContext(state={"flow_id": str(uuid.uuid4()), "admitted_user_id": str(PUBLIC_ANONYMOUS_ACTOR_ID)})
     await _TASK_STORE.save(
         pb.Task(id=task_id, context_id="c", status=pb.TaskStatus(state=pb.TaskState.TASK_STATE_WORKING)), ctx
     )
@@ -737,13 +1357,18 @@ async def test_jsonrpc_flag_off_returns_404(client: AsyncClient, active_user, ec
 
 @pytest.mark.usefixtures("a2a_flag_on")
 async def test_jsonrpc_non_agent_or_disabled_returns_404(client: AsyncClient, active_user, echo_flow_data):
-    """Workflow-typed and a2a-disabled flows 404 on the JSON-RPC route, like the card route."""
+    """Unknown and existing private flows have an identical JSON-RPC transport-level 404."""
     workflow_id = await _create_flow(active_user.id, data=echo_flow_data, flow_type=FlowType.WORKFLOW)
     disabled_id = await _create_flow(active_user.id, data=echo_flow_data, a2a_enabled=False)
 
-    assert (await _jsonrpc(client, workflow_id, "message/send", _text_message("hi"))).status_code == 404
-    assert (await _jsonrpc(client, disabled_id, "message/send", _text_message("hi"))).status_code == 404
-    assert (await _jsonrpc(client, uuid.uuid4(), "message/send", _text_message("hi"))).status_code == 404
+    responses = [
+        await _jsonrpc(client, workflow_id, "message/send", _text_message("hi")),
+        await _jsonrpc(client, disabled_id, "message/send", _text_message("hi")),
+        await _jsonrpc(client, uuid.uuid4(), "message/send", _text_message("hi")),
+    ]
+
+    assert [response.status_code for response in responses] == [404, 404, 404]
+    assert [response.json() for response in responses] == [{"detail": "Not Found"}] * 3
 
 
 # --- multi-turn / contextId ------------------------------------------------
@@ -759,10 +1384,10 @@ async def _session_texts(session_id) -> set[str]:
     return {row.text for row in rows}
 
 
-def _derive_session(owner_id, flow_id, context_id) -> str | None:
+def _derive_session(principal_id, flow_id, context_id) -> str | None:
     """The internal chat session_id the A2A run derives from a client contextId.
 
-    Mirrors ``_run_flow`` exactly: the contextId is namespaced under a per-(owner, flow)
+    Mirrors ``_run_flow`` exactly: the contextId is namespaced under a per-(principal, flow)
     virtual id, and an over-bound composed key is hashed (never collapsed to the shared
     per-flow default), so stored messages never sit under the bare, client-controlled
     contextId.
@@ -774,11 +1399,18 @@ def _derive_session(owner_id, flow_id, context_id) -> str | None:
 
     if not context_id:
         return None
-    namespace = str(compute_virtual_flow_id(owner_id, flow_id))
+    namespace = str(compute_virtual_flow_id(principal_id, flow_id))
     scoped = scope_session_to_namespace(context_id, namespace)
     if scoped and len(scoped) <= GLOBAL_KEY_MAX_LEN:
         return scoped
     return f"{namespace}:{hashlib.sha256(context_id.encode()).hexdigest()}"
+
+
+def _derive_public_session(flow_id, context_id) -> str | None:
+    """Derive the session used by an anonymous, direct-link A2A execution."""
+    from langflow.api.v1.a2a import PUBLIC_ANONYMOUS_ACTOR_ID
+
+    return _derive_session(PUBLIC_ANONYMOUS_ACTOR_ID, flow_id, context_id)
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -801,7 +1433,7 @@ async def test_context_id_threads_into_flow_session(client: AsyncClient, active_
 
     # The run persists its output under the namespaced session, not the bare contextId
     # (and not the default str(flow.id) fallback).
-    scoped_texts = await _session_texts(_derive_session(active_user.id, flow_id, context_id))
+    scoped_texts = await _session_texts(_derive_public_session(flow_id, context_id))
     assert "hello a2a" in scoped_texts, "the run's messages were not stored under the namespaced session"
     assert await _session_texts(context_id) == set(), "messages must not be addressable by the bare client contextId"
 
@@ -816,8 +1448,8 @@ async def test_distinct_context_ids_get_distinct_sessions(client: AsyncClient, a
     await _jsonrpc(client, flow_id, "message/send", _text_message("from a", context_id=ctx_a))
     await _jsonrpc(client, flow_id, "message/send", _text_message("from b", context_id=ctx_b))
 
-    a_texts = await _session_texts(_derive_session(active_user.id, flow_id, ctx_a))
-    b_texts = await _session_texts(_derive_session(active_user.id, flow_id, ctx_b))
+    a_texts = await _session_texts(_derive_public_session(flow_id, ctx_a))
+    b_texts = await _session_texts(_derive_public_session(flow_id, ctx_b))
 
     assert "from a" in a_texts
     assert "from b" in b_texts
@@ -828,7 +1460,7 @@ async def test_distinct_context_ids_get_distinct_sessions(client: AsyncClient, a
 async def test_same_context_id_across_flows_does_not_share_session(client: AsyncClient, active_user, echo_flow_data):
     """The same contextId on two different flows does NOT share chat memory (cross-flow hijack fix).
 
-    The contextId is namespaced under a per-(owner, flow) virtual id, so an identical client
+    The contextId is namespaced under a per-(principal, flow) virtual id, so an identical client
     contextId resolves to a different session per flow. Multi-turn on the same flow with the same
     contextId still shares one session.
     """
@@ -842,8 +1474,8 @@ async def test_same_context_id_across_flows_does_not_share_session(client: Async
     # One turn on flow_b reusing the same contextId must not bleed into flow_a's session.
     await _jsonrpc(client, flow_b, "message/send", _text_message("b turn 1", context_id=shared_ctx))
 
-    session_a = _derive_session(active_user.id, flow_a, shared_ctx)
-    session_b = _derive_session(active_user.id, flow_b, shared_ctx)
+    session_a = _derive_public_session(flow_a, shared_ctx)
+    session_b = _derive_public_session(flow_b, shared_ctx)
     assert session_a != session_b
 
     a_texts = await _session_texts(session_a)
@@ -881,8 +1513,8 @@ async def test_oversized_context_ids_get_distinct_hashed_sessions(client: AsyncC
     assert result_a["result"]["status"]["state"] == "completed"
     assert result_a["result"]["contextId"] == huge_a  # protocol value preserved, just not used verbatim as session_id
 
-    session_a = _derive_session(active_user.id, flow_id, huge_a)
-    session_b = _derive_session(active_user.id, flow_id, huge_b)
+    session_a = _derive_public_session(flow_id, huge_a)
+    session_b = _derive_public_session(flow_id, huge_b)
 
     # Two different long contextIds get two different (bounded, hashed) sessions.
     assert session_a != session_b
@@ -944,6 +1576,196 @@ async def test_resume_input_required_task_completes(client: AsyncClient, active_
     assert resumed["id"] == task_id
     assert resumed["status"]["state"] == "completed"
     assert resumed["artifacts"][0]["parts"][0]["text"] == "Approve this?"
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_resume_meters_the_completed_hitl_run(client: AsyncClient, active_user, human_input_flow_data):
+    """The resume that finishes a HITL run emits exactly one run event, keyed by the task id.
+
+    The paused first segment emits nothing (``execute_sync_workflow`` skips a parked run), and
+    resume goes through ``run_graph_internal`` rather than ``execute_sync_workflow``, so without
+    the resume-path emission the whole run would never reach ``run_event_store`` — i.e. would
+    never be metered.
+    """
+    from uuid import UUID
+
+    from langflow.services.telemetry.run_event_store import pop_all
+
+    flow_id = await _create_flow(active_user.id, data=human_input_flow_data)
+
+    paused = (await _jsonrpc(client, flow_id, "message/send", _text_message("start"))).json()["result"]
+    task_id, context_id = paused["id"], paused["contextId"]
+    # The run id is the task id normalized the way the sync path derives its job_id.
+    run_id = str(UUID(task_id))
+    # The parked segment must not be metered, and any events from earlier work are drained here.
+    assert [event for event in pop_all() if event.run_id == run_id] == []
+
+    resumed = (
+        await _jsonrpc(
+            client,
+            flow_id,
+            "message/send",
+            _text_message("Approve", message_id="m2", context_id=context_id, task_id=task_id),
+        )
+    ).json()["result"]
+    assert resumed["status"]["state"] == "completed"
+
+    events = [event for event in pop_all() if event.run_id == run_id]
+    assert len(events) == 1
+    assert events[0].run_success is True
+    assert events[0].run_is_webhook is False
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_re_parked_resume_is_not_metered(client: AsyncClient, active_user, human_input_flow_data):
+    """A reply that re-parks the task did not finish a run, so it emits no run event."""
+    from uuid import UUID
+
+    from langflow.services.telemetry.run_event_store import pop_all
+
+    flow_id = await _create_flow(active_user.id, data=human_input_flow_data)
+    paused = (await _jsonrpc(client, flow_id, "message/send", _text_message("start"))).json()["result"]
+    task_id, context_id = paused["id"], paused["contextId"]
+    pop_all()
+
+    reparked = (
+        await _jsonrpc(
+            client,
+            flow_id,
+            "message/send",
+            _text_message("maybe", message_id="m2", context_id=context_id, task_id=task_id),
+        )
+    ).json()["result"]
+    assert reparked["status"]["state"] == "input-required"
+    assert [event for event in pop_all() if event.run_id == str(UUID(task_id))] == []
+
+
+async def test_resume_cancellation_is_not_metered(active_user, echo_flow_data, monkeypatch):
+    """A client disconnect mid-resume is not a workflow failure, so it emits no run event.
+
+    Mirrors the streaming path, which suppresses telemetry on ``_stream_cancelled``.
+    """
+    import asyncio as _asyncio
+
+    from langflow.api.v1 import a2a as a2a_module
+    from langflow.services.telemetry.run_event_store import pop_all
+    from lfx.graph.checkpoint.schema import GraphCheckpoint
+
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data)
+    task_id = str(uuid.uuid4())
+    principal = str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID)
+    checkpoint = GraphCheckpoint(
+        run_id=task_id,
+        flow_id=str(flow_id),
+        user_id=principal,
+        flow_payload=echo_flow_data,
+        pause_context={"data": {"request_id": "node:run"}},
+    )
+
+    class FakeStore:
+        async def load_by_run_id(self, run_id):
+            assert run_id == task_id
+            return checkpoint
+
+        async def claim_by_run_id(self, run_id):
+            assert run_id == task_id
+            return True
+
+        async def delete_by_run_id(self, run_id):
+            assert run_id == task_id
+
+    class FakeGraph:
+        session_id = "session-1"
+
+        def get_terminal_nodes(self):
+            return []
+
+    def fake_resume(*_args):
+        return FakeGraph()
+
+    async def cancelled_run(*_args, **_kwargs):
+        raise _asyncio.CancelledError
+
+    async def fake_prepare(data):
+        return data
+
+    monkeypatch.setattr(a2a_module, "A2ACheckpointStore", FakeStore)
+    monkeypatch.setattr(a2a_module, "validate_public_flow_no_code_execution", lambda _data: None)
+    monkeypatch.setattr(a2a_module, "prepare_public_flow_build", fake_prepare)
+    monkeypatch.setattr(a2a_module, "resume_graph_with_decision", fake_resume)
+    monkeypatch.setattr("langflow.processing.process.run_graph_internal", cancelled_run)
+
+    pop_all()
+    with pytest.raises(_asyncio.CancelledError):
+        await a2a_module._resume_flow(flow_id, task_id, "Approve", admitted_user_id=principal)
+
+    assert [event for event in pop_all() if event.run_id == str(uuid.UUID(task_id))] == []
+
+
+async def test_resume_failure_is_metered_as_a_failed_run(active_user, echo_flow_data, monkeypatch):
+    """An ordinary resume failure emits exactly one failed run event and drops the checkpoint.
+
+    The sibling test above covers ``CancelledError``, which derives from ``BaseException`` and
+    so never reaches ``except Exception``; this one pins the branch that does.
+    """
+    from langflow.api.v1 import a2a as a2a_module
+    from langflow.services.telemetry.run_event_store import pop_all
+    from lfx.graph.checkpoint.schema import GraphCheckpoint
+
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data)
+    task_id = str(uuid.uuid4())
+    principal = str(a2a_module.PUBLIC_ANONYMOUS_ACTOR_ID)
+    checkpoint = GraphCheckpoint(
+        run_id=task_id,
+        flow_id=str(flow_id),
+        user_id=principal,
+        flow_payload=echo_flow_data,
+        pause_context={"data": {"request_id": "node:run"}},
+    )
+    deleted: list[str] = []
+
+    class FakeStore:
+        async def load_by_run_id(self, run_id):
+            assert run_id == task_id
+            return checkpoint
+
+        async def claim_by_run_id(self, run_id):
+            assert run_id == task_id
+            return True
+
+        async def delete_by_run_id(self, run_id):
+            deleted.append(run_id)
+
+    class FakeGraph:
+        session_id = "session-1"
+
+        def get_terminal_nodes(self):
+            return []
+
+    async def failing_run(*_args, **_kwargs):
+        msg = "component blew up"
+        raise RuntimeError(msg)
+
+    async def fake_prepare(data):
+        return data
+
+    monkeypatch.setattr(a2a_module, "A2ACheckpointStore", FakeStore)
+    monkeypatch.setattr(a2a_module, "validate_public_flow_no_code_execution", lambda _data: None)
+    monkeypatch.setattr(a2a_module, "prepare_public_flow_build", fake_prepare)
+    monkeypatch.setattr(a2a_module, "resume_graph_with_decision", lambda *_args: FakeGraph())
+    monkeypatch.setattr("langflow.processing.process.run_graph_internal", failing_run)
+
+    pop_all()
+    with pytest.raises(RuntimeError, match="component blew up"):
+        await a2a_module._resume_flow(flow_id, task_id, "Approve", admitted_user_id=principal)
+
+    # The checkpoint is dropped so the terminal task isn't orphaned.
+    assert deleted == [task_id]
+
+    events = [event for event in pop_all() if event.run_id == str(uuid.UUID(task_id))]
+    assert len(events) == 1
+    assert events[0].run_success is False
+    assert "component blew up" in events[0].run_error_message
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -1070,17 +1892,166 @@ async def test_apikey_folder_rejects_invalid_key(client: AsyncClient, active_use
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
-async def test_apikey_folder_accepts_owner_key(client: AsyncClient, active_user, echo_flow_data):
+async def test_apikey_folder_accepts_owner_key(client: AsyncClient, active_user, echo_flow_data, monkeypatch):
     """A valid key owned by the flow owner runs the flow."""
     flow_id = await _apikey_flow(active_user, echo_flow_data)
     key = await _create_api_key(active_user.id)
+    set_telemetry_user = Mock()
+    monkeypatch.setattr("langflow.api.v1.a2a.set_authenticated_telemetry_user", set_telemetry_user)
 
     resp = await _jsonrpc(client, flow_id, "message/send", _text_message("hello a2a"), headers={"x-api-key": key})
 
     assert resp.status_code == 200
+    set_telemetry_user.assert_called_once()
+    telemetry_user = set_telemetry_user.call_args.args[0]
+    assert telemetry_user.id == active_user.id
+    assert telemetry_user.username == active_user.username
     result = resp.json()["result"]
     assert result["status"]["state"] == "completed"
     assert result["artifacts"][0]["parts"][0]["text"] == "hello a2a"
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_apikey_admin_only_run_returns_completed_task(
+    client: AsyncClient, active_user, echo_flow_data, monkeypatch
+):
+    """An owner key can execute a trusted echo graph with administrator-only policy enabled."""
+    _refresh_template_sources(echo_flow_data)
+    flow_id = await _apikey_flow(active_user, echo_flow_data)
+    key = await _create_api_key(active_user.id)
+    monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", True)
+
+    response = await _jsonrpc(
+        client, flow_id, "message/send", _text_message("trusted echo"), headers={"x-api-key": key}
+    )
+
+    assert response.status_code == 200
+    assert "error" not in response.json()
+    result = response.json()["result"]
+    assert result["status"]["state"] == "completed"
+    assert result["artifacts"][0]["parts"][0]["text"] == "trusted echo"
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_apikey_admin_only_denial_returns_failed_task(
+    client: AsyncClient, active_user, echo_flow_data, monkeypatch
+):
+    """Denied source returns a redacted failed Task without invoking the workflow executor."""
+    from unittest.mock import AsyncMock
+
+    from langflow.api.v2 import workflow
+
+    _refresh_template_sources(echo_flow_data)
+    echo_flow_data["nodes"][0]["data"]["node"]["template"]["code"]["value"] += "\n# untrusted local edit"
+    flow_id = await _apikey_flow(active_user, echo_flow_data)
+    key = await _create_api_key(active_user.id)
+    monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", True)
+    execute = AsyncMock()
+    monkeypatch.setattr(workflow, "execute_sync_workflow_with_timeout", execute)
+
+    response = await _jsonrpc(client, flow_id, "message/send", _text_message("hello"), headers={"x-api-key": key})
+
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["status"]["state"] == "failed"
+    assert result["status"]["message"]["parts"][0]["text"] == "Flow execution failed"
+    assert not result.get("artifacts")
+    execute.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_apikey_resume_policy_denial_returns_failed_task(
+    client: AsyncClient, active_user, human_input_flow_data, monkeypatch
+):
+    """A resumed task rechecks policy and retains its checkpoint when source is denied."""
+    from unittest.mock import AsyncMock
+
+    from langflow.api.v1.a2a import A2ACheckpointStore
+    from langflow.processing import process
+
+    _refresh_template_sources(human_input_flow_data)
+    flow_id = await _apikey_flow(active_user, human_input_flow_data)
+    key = await _create_api_key(active_user.id)
+    headers = {"x-api-key": key}
+    paused = (await _jsonrpc(client, flow_id, "message/send", _text_message("start"), headers=headers)).json()["result"]
+    assert paused["status"]["state"] == "input-required"
+    store = A2ACheckpointStore()
+    checkpoint = await store.load_by_run_id(paused["id"])
+    assert checkpoint is not None
+    checkpoint.flow_payload["nodes"][0]["data"]["node"]["template"]["code"]["value"] += "\n# untrusted local edit"
+    await store.save(checkpoint)
+    monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", True)
+    execute = AsyncMock()
+    monkeypatch.setattr(process, "run_graph_internal", execute)
+
+    response = await _jsonrpc(
+        client,
+        flow_id,
+        "message/send",
+        _text_message("Approve", message_id="m2", context_id=paused["contextId"], task_id=paused["id"]),
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["id"] == paused["id"]
+    assert result["status"]["state"] == "failed"
+    assert result["status"]["message"]["parts"][0]["text"] == "Flow execution failed"
+    assert not result.get("artifacts")
+    assert await store.load_by_run_id(paused["id"]) is not None
+    execute.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_apikey_folder_enforces_scoped_execute_permission(
+    client: AsyncClient,
+    active_user,
+    echo_flow_data,
+):
+    """An owner key is still subject to plugin API-key scope policy before dispatch."""
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "apikey"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+    key = await _create_api_key(active_user.id)
+    settings_service = get_settings_service()
+
+    with install_policy_authz(settings_service):
+        denied = await _jsonrpc(
+            client,
+            flow_id,
+            "message/send",
+            _text_message("denied"),
+            headers={"x-api-key": key},
+        )
+    assert denied.status_code == 404
+
+    async with session_scope() as session:
+        role = AuthzRole(
+            name=f"a2a-executor-{uuid.uuid4().hex}",
+            permissions=["flow:execute"],
+            is_system=False,
+        )
+        session.add(role)
+        await session.flush()
+        session.add(
+            AuthzRoleAssignment(
+                user_id=active_user.id,
+                role_id=role.id,
+                domain_type="project",
+                domain_id=folder_id,
+            )
+        )
+        await session.commit()
+
+    with install_policy_authz(settings_service):
+        allowed = await _jsonrpc(
+            client,
+            flow_id,
+            "message/send",
+            _text_message("allowed"),
+            headers={"x-api-key": key},
+        )
+    assert allowed.status_code == 200
+    assert allowed.json()["result"]["status"]["state"] == "completed"
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -1105,6 +2076,37 @@ async def test_none_folder_stays_public(client: AsyncClient, active_user, echo_f
 
     assert resp.status_code == 200
     assert resp.json()["result"]["status"]["state"] == "completed"
+
+
+@pytest.mark.usefixtures("a2a_flag_on")
+async def test_public_tasks_get_reads_legacy_anonymous_scope(client: AsyncClient, active_user, echo_flow_data):
+    """A pre-stable-principal public task remains readable after upgrading."""
+    from a2a.server.context import ServerCallContext
+    from a2a.types import a2a_pb2 as pb
+    from google.protobuf.json_format import MessageToDict
+    from langflow.api.v1.a2a import DurableTaskStore
+    from langflow.services.database.models import A2ATask
+
+    folder_id = await _create_folder(active_user.id, auth_settings={"auth_type": "none"})
+    flow_id = await _create_flow(active_user.id, data=echo_flow_data, folder_id=folder_id)
+    task_id = uuid.uuid4().hex
+    task = pb.Task(
+        id=task_id,
+        context_id="legacy-public-context",
+        status=pb.TaskStatus(state=pb.TaskState.TASK_STATE_COMPLETED),
+    )
+
+    async with session_scope() as session:
+        session.add(A2ATask(id=task_id, owner=f"{flow_id}:", task=MessageToDict(task)))
+        await session.commit()
+
+    response = await _jsonrpc(client, flow_id, "tasks/get", {"id": task_id})
+
+    assert response.status_code == 200
+    assert response.json()["result"]["id"] == task_id
+
+    protected_context = ServerCallContext(state={"flow_id": str(flow_id), "admitted_user_id": str(active_user.id)})
+    assert await DurableTaskStore().get(task_id, protected_context) is None
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -1137,11 +2139,14 @@ async def test_unknown_folder_auth_type_fails_closed(client: AsyncClient, active
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
-async def test_card_get_public_for_apikey_folder(client: AsyncClient, active_user, echo_flow_data):
-    """Discovery stays public even for an apikey folder (only the jsonrpc route enforces)."""
+async def test_card_denies_credentials_without_flow_access(client: AsyncClient, active_user, echo_flow_data):
     flow_id = await _apikey_flow(active_user, echo_flow_data)
+    other_user_id = await _create_other_user()
+    key = await _create_api_key(other_user_id)
 
-    assert (await client.get(_card_url(flow_id))).status_code == 200
+    response = await client.get(_card_url(flow_id), headers={"x-api-key": key})
+
+    assert response.status_code == 404
 
 
 @pytest.mark.usefixtures("a2a_flag_on")
@@ -1909,9 +2914,53 @@ async def test_task_scope_key_is_postgres_safe():
     from langflow.api.v1.a2a import _task_scope
 
     flow_id = uuid.uuid4().hex
-    key = _task_scope(ServerCallContext(state={"flow_id": flow_id}))
+    key = _task_scope(ServerCallContext(state={"flow_id": flow_id, "admitted_user_id": str(uuid.uuid4())}))
     assert "\x00" not in key
     assert flow_id in key
+
+
+def test_task_scope_requires_server_admitted_principal():
+    from a2a.server.context import ServerCallContext
+    from langflow.api.v1.a2a import _task_scope
+
+    with pytest.raises(RuntimeError, match="admitted principal"):
+        _task_scope(ServerCallContext(state={"flow_id": str(uuid.uuid4())}))
+
+
+async def test_task_and_push_scopes_bind_the_server_admitted_principal():
+    """Changing a folder's auth mode cannot cross-read tasks or push configs for the prior principal."""
+    from a2a.server.context import ServerCallContext
+    from langflow.api.v1.a2a import PUBLIC_ANONYMOUS_ACTOR_ID, _push_config_scope, _task_scope
+
+    flow_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    owner_context = ServerCallContext(state={"flow_id": flow_id, "admitted_user_id": owner_id})
+    public_context = ServerCallContext(state={"flow_id": flow_id, "admitted_user_id": str(PUBLIC_ANONYMOUS_ACTOR_ID)})
+
+    assert _task_scope(owner_context) != _task_scope(public_context)
+    assert _push_config_scope(owner_context) != _push_config_scope(public_context)
+    assert owner_id in _task_scope(owner_context)
+    assert str(PUBLIC_ANONYMOUS_ACTOR_ID) in _push_config_scope(public_context)
+
+
+@pytest.mark.usefixtures("client")
+async def test_durable_task_store_isolates_public_and_protected_admission_principals():
+    """A task admitted while protected is not readable after the same flow becomes public, or vice versa."""
+    from a2a.server.context import ServerCallContext
+    from a2a.types import a2a_pb2 as pb
+    from langflow.api.v1.a2a import PUBLIC_ANONYMOUS_ACTOR_ID, DurableTaskStore
+
+    flow_id = str(uuid.uuid4())
+    owner_context = ServerCallContext(state={"flow_id": flow_id, "admitted_user_id": str(uuid.uuid4())})
+    public_context = ServerCallContext(state={"flow_id": flow_id, "admitted_user_id": str(PUBLIC_ANONYMOUS_ACTOR_ID)})
+    task_id = uuid.uuid4().hex
+    task = pb.Task(id=task_id, status=pb.TaskStatus(state=pb.TaskState.TASK_STATE_COMPLETED))
+    store = DurableTaskStore()
+
+    await store.save(task, owner_context)
+
+    assert await store.get(task_id, owner_context) is not None
+    assert await store.get(task_id, public_context) is None
 
 
 @pytest.mark.usefixtures("a2a_flag_on")

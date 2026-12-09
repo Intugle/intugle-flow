@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import {
   type NavigateFunction,
   type NavigateOptions,
@@ -12,23 +13,28 @@ export function useCustomNavigate(): NavigateFunction {
 
   const { customParam } = useParams();
 
-  function navigate(to: To | number, options?: NavigateOptions) {
-    if (typeof to === "number") {
-      domNavigate(to);
-    } else if (typeof to === "string") {
-      // Disallow unsafe paths with leading backslashes or protocol-relative prefixes
-      if (to.startsWith("\\") || to.startsWith("//") || to.startsWith("/\\")) {
-        console.warn("Blocked potentially unsafe navigation:", to);
-        return;
+  return useCallback(
+    (to: To | number, options?: NavigateOptions) => {
+      if (typeof to === "number") {
+        domNavigate(to);
+      } else if (typeof to === "string") {
+        // Disallow unsafe paths with leading backslashes or protocol-relative prefixes
+        if (
+          to.startsWith("\\") ||
+          to.startsWith("//") ||
+          to.startsWith("/\\")
+        ) {
+          console.warn("Blocked potentially unsafe navigation:", to);
+          return;
+        }
+        domNavigate(
+          ENABLE_CUSTOM_PARAM && to[0] === "/" ? `/${customParam}${to}` : to,
+          options,
+        );
+      } else {
+        domNavigate(to, options);
       }
-      domNavigate(
-        ENABLE_CUSTOM_PARAM && to[0] === "/" ? `/${customParam}${to}` : to,
-        options,
-      );
-    } else {
-      domNavigate(to, options);
-    }
-  }
-
-  return navigate;
+    },
+    [customParam, domNavigate],
+  );
 }
