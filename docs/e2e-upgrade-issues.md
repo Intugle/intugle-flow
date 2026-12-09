@@ -22,6 +22,7 @@ all flows or memories.
 | Reused backend cannot resolve `python` for MCP and runs from the repository root. | Runtime-only fix: restart with the virtualenv on PATH and frontend working directory so the checked-in relative fixture path resolves. Same PostgreSQL database and tracing settings retained. |
 | Restarted backend briefly refused health connections during imports. | Bounded readiness retries reached `{"status":"ok"}` before tests ran. |
 | Backend prints “PyTorch was not found”. | Non-blocking for this suite, which uses the HTTP loopback model rather than local Transformers models. No PyTorch installation added. |
+| Background backend task later reported `Shell.NotFoundError`; port 7860 was unavailable. | Occurred after all validation passed. No shutdown exception appeared in the log; cause unconfirmed. Restarted detached with the same runtime settings/database and verified `{"status":"ok"}`. No tests rerun after this final restart. |
 | New A2A node overlaps the orchestrator's Tools handle. | Move the new node using the canvas before connecting; do not force a click through another node. |
 | MCP URL test hook points to a wrapper, not an input. | Fill its nested textbox. Local MCP discovery now works after the runtime restart. |
 | A2A component span in Tool Mode describes tool construction, not invocation. | Expand the Agent's trace children and inspect `send_to_agent` execution rather than the component's tool-definition output. |
