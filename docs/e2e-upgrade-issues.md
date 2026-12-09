@@ -6,6 +6,33 @@ Deterministic Playwright checks use the loopback OpenAI stub, one worker, and no
 subagents. Preserve the PostgreSQL “Support & Research Hub” demo; never delete
 all flows or memories.
 
+## PR review status
+
+PR: [Intugle/intugle-flow#10](https://github.com/Intugle/intugle-flow/pull/10)
+
+Branch: `chore/upgrade-langflow-main` → `main`
+
+- Upstream upgrade and Intugle customizations are ready for review. `docs/` is
+  **retained**; the earlier removal was reverted.
+- Combined deterministic feature suite: **13/13 passed**. New export/import
+  regression: **1/1 passed**, with deployed-dev and dev-export-to-local checks
+  also passing.
+- Storage upgrade / owner-rename suites: **52 passed**. The actual copied
+  `NewDocument` source is safely rejected without changing its source or cached
+  counts; valid native fixture stores migrate successfully.
+- Supplied export corpus: **5/6 preservation checks passed**. SAP loses one
+  structured-file edge and changes three Azure model selections in the current
+  local environment with unavailable/redacted credentials.
+
+**Not deployment-ready:** recover or rebuild the correct `NewDocument` store,
+resolve/verify SAP edge and model preservation, and complete staging image,
+auth/SSO and security-scan checks before rollout. Keep the storage warning and
+original data; a successful safety check is not data recovery.
+
+PR tooling initially resolved the upstream GitHub repository, so all PR/push
+operations explicitly target the Intugle fork. The remote PR head was verified
+as an ancestor of this branch; no force push is required.
+
 ## Issues
 
 | Issue | Status / resolution |
