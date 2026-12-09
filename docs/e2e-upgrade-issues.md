@@ -33,6 +33,10 @@ PR tooling initially resolved the upstream GitHub repository, so all PR/push
 operations explicitly target the Intugle fork. The remote PR head was verified
 as an ancestor of this branch; no force push is required.
 
+GitHub's push notice reports **61 vulnerabilities on the existing default
+branch** (3 critical, 9 high, 22 moderate, 27 low). This is not a scan of the
+upgrade branch; image/dependency scanning remains a rollout gate.
+
 ## Issues
 
 | Issue | Status / resolution |
