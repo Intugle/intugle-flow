@@ -32,7 +32,7 @@ all flows or memories.
 | Memory embeddings model is disabled by default. | Enable `OpenAI::embeddings::text-embedding-3-small`; refresh the picker if its catalog is stale. |
 | Traces were globally disabled in the default E2E backend config. | Use the existing local backend with `LANGFLOW_DEACTIVATE_TRACING=false`; do not change global config. |
 | Local environment inherits the Kubernetes job queue. | Override `LANGFLOW_JOB_QUEUE_TYPE=asyncio` for local commands. Existing backend has no queue override and uses the runtime's `asyncio` default. |
-| Local “Storage upgrade needs attention” PVC warning. | Known environment artifact; not fixed by these tests. |
+| Local “Storage upgrade needs attention” warning. | Verified status API: legacy knowledge base `NewDocument` (`a8368ca3-bd53-4632-8244-9cdb5a649695`) reports `legacy_source_missing`. Inventory scan is complete with zero issues; no memory base is flagged. This is a missing legacy storage source, not a generic PVC warning. Do not disable migration safeguards globally or delete the base without confirming it is obsolete. |
 | Repository has no CodeGraph index. | Use normal file tools; no index created. |
 | Initial instructions search entered sibling infrastructure folders and got permission errors. | No files changed; subsequent searches are scoped to this repository. |
 
@@ -84,3 +84,68 @@ Use `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` and the loopback test key, with
 `LANGFLOW_PROVIDER_CREDENTIAL_ALLOWED_HOSTS=http://127.0.0.1`.
 
 Trace assertions intentionally fail when tracing is disabled; they never skip.
+
+## Deployed dev comparison and export/import (2026-12-09)
+
+### Storage investigation
+
+- Used the existing authenticated browser session; no supplied credentials were
+  written to files or logs.
+- `dev.intugle.ai` → sidebar **Intugle Flow** successfully opens
+  `https://flow-dev.intugle.ai/flows`.
+- Kubernetes namespace `langflow`: all five listed pods were Running/Ready.
+  Backend image is `intugle-flow-backend:latest`; its shared PVC is mounted at
+  `/app/data`. The deployed database migration head is `d19e7b3c5a42`, while the
+  upgraded local rehearsal is at `b7c9d1e3f508`.
+- The deployed storage-status endpoint returns 404: that deployment does not
+  expose the upgraded migration-status API. Its absence of a banner does **not**
+  establish storage health.
+- The same `NewDocument` ID exists in the deployed PostgreSQL database. It is
+  marked `ready`, backend `chroma`, with cached counts of 222 chunks / 36,963
+  words and an empty backend configuration.
+- Its legacy directory exists at
+  `/app/data/langflow/knowledge_bases/<owner>/NewDocument`, but `chroma.sqlite3`
+  is **0 bytes**. Read-only SQLite inspection found no `embeddings` table.
+  Only the empty SQLite file, a journal and embedding metadata were present.
+  Other discovered legacy Chroma files under the same storage root were also
+  zero bytes.
+- The browser account's Knowledge page lists no bases; `NewDocument` belongs to
+  a different stored owner. This is not evidence that the base is obsolete.
+- **Decision:** keep the warning. Find a valid vector-store backup or confirm
+  original documents and rebuild the base. Cached PostgreSQL/metadata counts
+  alone cannot recover or verify the vectors. No existing knowledge base, PVC,
+  migration state or document was changed; no migration/re-ingestion was run.
+
+### Export/import results
+
+- **Deployed UI: passed.** Seeded an isolated no-LLM chat echo flow, used
+  **Share → Export**, and left **Save with my API keys** unchecked.
+  The downloaded JSON parsed successfully and contained no populated credential
+  fields. Sidebar **Upload a flow** imported it as a new `(1)` flow, preserving
+  description, three node types, one edge and component values. Import
+  regenerated node IDs and remapped the edge, as expected.
+- The imported deployed flow completed in Playground and returned
+  `E2E export import echo verified` verbatim. Both test-created deployed flows
+  were deleted by their exact IDs; verification found zero remaining test flows
+  and the original six account-visible flows.
+- **Upgraded local round trip: passed.** Added
+  `src/frontend/tests/core/features/flow-export-import.spec.ts`. It checks JSON
+  download, excluded-key selection, duplicate-name handling, preserved graph
+  wiring/default input/description, unchanged original flow and successful
+  imported-flow execution. It cleans up only its own flow IDs.
+- **Cross-version compatibility: passed.** Imported the actual deployed JSON
+  through the upgraded local UI, verified three nodes / one edge and an exact
+  Playground echo, then deleted only that local test flow.
+- The non-secret deployed test export is retained at
+  `/tmp/opencode/dev-flow-export-03ed61a3.json`; it is not a committed fixture.
+  Flow JSON export/import does not prove knowledge-vector storage recovery.
+
+### Additional issues encountered
+
+| Issue | Resolution / limit |
+| --- | --- |
+| Pod Python could not resolve `langflow` distribution metadata. | Compared deployment image and database migration head instead; no runtime packages installed or changed. |
+| Clicking the assistant onboarding dismissal unexpectedly added a default custom node to the isolated test canvas. | Verified the actual exported/imported graph (three nodes / one edge). No existing flow was affected; attribution to app versus desktop pointer automation is unconfirmed. |
+| Full browser navigation hit the test editor's unsaved-changes dialog. | Used project navigation and waited for the existing save to finish. |
+| Desktop browser refused a native file picker. | Used the actual generated file input with `browser.files.upload`; import succeeded. |
+| First local round-trip run failed fixture teardown on an unsettled flow-list GET after upload. | Wait for the imported card to render before navigating away. Repeat run passed without suppressing request/error checks. |
