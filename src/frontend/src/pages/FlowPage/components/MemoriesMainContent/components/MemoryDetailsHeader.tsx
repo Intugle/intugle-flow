@@ -90,6 +90,7 @@ export function MemoryDetailsHeader({
                   checked={memory.is_active}
                   onCheckedChange={(checked) => handleToggleActive(checked)}
                   aria-label={t("memory.toggleAutoCapture")}
+                  data-testid="memory-activate-switch"
                   className="data-[state=checked]:bg-accent-emerald-foreground"
                 />
               </div>
@@ -220,6 +221,7 @@ export function MemoryDetailsHeader({
             size="icon"
             disabled={deleteMutation.isPending}
             aria-label="Delete memory"
+            data-testid="memory-delete-button"
           >
             <IconComponent name="Trash2" className="h-4 w-4 text-destructive" />
           </Button>

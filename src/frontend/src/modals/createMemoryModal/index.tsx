@@ -287,6 +287,7 @@ export default function CreateMemoryModal({
           label: t("memory.createModalTitle"),
           icon: <ForwardedIconComponent name="Plus" className="h-4 w-4" />,
           loading: createMemoryMutation.isPending,
+          dataTestId: "memory-create-submit",
           disabled:
             !name.trim() ||
             !modelCatalogReady ||

@@ -45,6 +45,7 @@ export function MemoriesSidebar({
           onClick={onCreateMemory}
           disabled={!currentFlowId}
           className="mt-3 rounded-[10px]"
+          data-testid="memories-create-button"
         >
           <IconComponent name="Plus" className="h-3.5 w-3.5" />
           {t("memory.createButton")}
@@ -56,6 +57,7 @@ export function MemoriesSidebar({
           value={memoriesSearch}
           onChange={(e) => setMemoriesSearch(e.target.value)}
           placeholder={t("memory.searchMemories")}
+          data-testid="memories-search-input"
         />
       </div>
 
@@ -80,6 +82,7 @@ export function MemoriesSidebar({
                   key={memoryItem.id}
                   type="button"
                   onClick={() => onSelectMemory?.(memoryItem.id)}
+                  data-testid={`memory-item-${memoryItem.name}`}
                   className={cn(
                     "flex w-full items-center justify-between rounded-md px-3 py-2 text-left transition-colors",
                     isSelected
