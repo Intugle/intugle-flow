@@ -149,3 +149,89 @@ Trace assertions intentionally fail when tracing is disabled; they never skip.
 | Full browser navigation hit the test editor's unsaved-changes dialog. | Used project navigation and waited for the existing save to finish. |
 | Desktop browser refused a native file picker. | Used the actual generated file input with `browser.files.upload`; import succeeded. |
 | First local round-trip run failed fixture teardown on an unsettled flow-list GET after upload. | Wait for the imported card to render before navigating away. Repeat run passed without suppressing request/error checks. |
+
+## Actual NewDocument upgrade sandbox and supplied exports
+
+### Upgrade process
+
+- Copied only the dev `NewDocument` directory to
+  `/tmp/opencode/newdocument-legacy-copy` using read-only Kubernetes access.
+  Ran the actual upgrade coordinator against that copy with an isolated SQLite
+  application database, not the deployed database or the saved demo.
+- **New evidence:** the copied sidecar ID is
+  `b9fc02ce-229b-4743-98b8-6406bbad904e`, not the database's
+  `a8368ca3-bd53-4632-8244-9cdb5a649695`. Its counts are zero. A same-name directory
+  alone therefore does not establish provenance for the original 222 chunks.
+- With the actual copied empty SQLite file, journal and sidecar, upgrade and retry
+  both finish fenced as `needs_attention` / `validation_failed`. Backend remains
+  Chroma, generation remains 1, PostgreSQL-equivalent cached counts remain
+  222 chunks / 36,963 words, and source fingerprints remain unchanged. No empty
+  SQLite replacement is activated.
+- Added a repeatable backend regression test for a zero-byte `NewDocument`
+  source, covering both matching and stale/zero-count sidecars.
+- **Success path also passed:** real native Chroma fixture stores from versions
+  0.5.23 and 1.5.9 migrate automatically and under a managed receipt, preserving
+  239 documents, vectors, updates/deletions and source fingerprints. These are
+  valid fixture stores, **not recovered NewDocument data**.
+- Storage-upgrade and owner-rename suites: **52 passed**, sequentially. One
+  existing Starlette/httpx deprecation warning; no dependencies changed.
+- Actual-copy result: `/tmp/opencode/newdocument-upgrade-result.json`.
+  Reproducer: `/tmp/opencode/verify-newdocument-upgrade.py`.
+- The first actual-copy check incorrectly assumed the sidecar counts/ID matched
+  PostgreSQL. Inspection corrected that assumption. Source attribution in the
+  controlled current-owner layout succeeds, then native reader validation fails;
+  it is not the same failure stage as the original local missing-directory case.
+
+### Six supplied flow files
+
+Imported each file through the upgraded local sidebar, opened its canvas, and
+exported it through Share → Export. Compared node types/counts, edge topology,
+non-secret field values and model identities. Internal `_frontend_*` flow/folder
+IDs are correctly regenerated and are not treated as user configuration.
+
+Used redacted in-memory copies for populated credential fields. Did not alter
+the originals or execute these flows' external integrations. Every temporary
+flow was deleted by its exact ID; original-file SHA-256 checks passed.
+
+| Supplied file | Bytes | Nodes | Edges imported → exported | Result |
+| --- | ---: | ---: | ---: | --- |
+| `api_request_testinggg.json` | 89,048 | 3 | 2 → 2 | Pass |
+| `Data Operations.json` | 217,931 | 3 | 2 → 2 | Pass |
+| `Invoice Handler (4).json` | 103,566 | 7 | 7 → 7 | Pass |
+| `Material Standardization SAP (3).json` | 738,695 | 20 | 21 → 20 | **Fail — edge and model preservation** |
+| `webhook_testingggg.json` | 44,525 | 4 | 2 → 2 | Pass |
+| `whatsapp healthcare (8).json` | 522,546 | 22 | 18 → 18 | Pass |
+
+The final runs took approximately 15–22 seconds per file for the whole
+import/open/export/check/cleanup sequence; these are not isolated performance
+benchmarks.
+
+**SAP findings, reproduced across three runs:**
+
+1. Import preserves all 21 edges. Opening the canvas reduces the File node's
+   outputs to `message`, although `selected_output` remains `dataframe`.
+   Export then contains only 20 edges: the connection from File's Structured
+   Content to `MaterialInputParser.input_df` is gone. The supplied File node has
+   no selected `path`, `file_path` or `file_id`; configuring the intended
+   structured input file is required. Do not call this round trip lossless.
+2. All three Agent nodes initially retain `gpt-4.1` / `Azure AI Foundry` on import.
+   The rendered/exported graph changes them to `claude-fable-5-2` / `Anthropic`
+   in the current local catalog with redacted credentials. The auto-selection
+   hook replaces a stale selection with its first available option. Provider
+   setup must be verified, and an explicit saved model should not be assumed
+   preserved under unavailable-provider conditions.
+
+The first WhatsApp comparison flagged regenerated private frontend IDs; after
+excluding those metadata fields, all 22 nodes, 18 edges and non-secret settings
+passed. The SAP failure remains open; no production behavior or supplied flow
+file was changed to force a pass.
+
+Results: `/tmp/opencode/provided-flow-export-results.json`.
+Repeatable corpus check (run from `src/frontend` with the local stack running):
+
+```sh
+LANGFLOW_JOB_QUEUE_TYPE=asyncio node /tmp/opencode/verify-provided-flow-exports.mjs \
+  /home/sujay-suryavanshi/intugle/api-ui/intugle-flow-exports
+```
+
+The check exits nonzero while the SAP preservation findings remain.

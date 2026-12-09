@@ -678,6 +678,54 @@ async def test_first_start_native_migration_without_docker_or_embeddings(databas
     await backend.teardown()
 
 
+@pytest.mark.parametrize("sidecar_matches", [True, False])
+async def test_new_document_zero_byte_chroma_requires_recovery_without_losing_cached_counts(database, sidecar_matches):
+    """Reject the observed NewDocument source instead of activating an empty replacement."""
+    row = KnowledgeBaseRecord(
+        user_id=database.user.id,
+        name="NewDocument",
+        backend_type="chroma",
+        chunks=222,
+        words=36963,
+    )
+    async with database.sessions() as session:
+        session.add(row)
+        await session.commit()
+    source = database.root / database.user.username / row.name
+    source.mkdir(parents=True)
+    (source / "chroma.sqlite3").touch()
+    (source / "embedding_metadata.json").write_text(
+        json.dumps(
+            {
+                "id": str(row.id if sidecar_matches else uuid4()),
+                "chunks": row.chunks if sidecar_matches else 0,
+                "words": row.words if sidecar_matches else 0,
+                "backend_type": "chroma",
+            }
+        )
+    )
+    fingerprint = maintenance.tree_fingerprint(source)
+    await coordinator.fence_legacy_records()
+    migration_id = None
+    for _ in range(2):
+        await coordinator.migrate_one(row.id)
+        current = await read_kb(database, row.id)
+        assert current.storage_state == "needs_attention"
+        assert current.backend_type == "chroma"
+        assert current.storage_generation == 1
+        assert current.chunks == 222
+        assert current.words == 36963
+        if migration_id is None:
+            migration_id = current.active_migration_id
+        assert current.active_migration_id == migration_id
+        async with database.sessions() as session:
+            run = await session.get(KnowledgeBaseStorageMigration, migration_id)
+        assert run.phase == "needs_attention"
+        assert run.error_code == "validation_failed"
+        assert maintenance.tree_fingerprint(source) == fingerprint
+        assert (source / "chroma.sqlite3").stat().st_size == 0
+
+
 async def test_background_copy_keeps_other_bases_usable_and_resumes_on_restart(database, monkeypatch):
     """Keep other stores usable while interrupted background migration resumes durably."""
     source = native_source(database)
