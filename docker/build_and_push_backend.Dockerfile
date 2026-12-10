@@ -13,6 +13,22 @@ ARG NODE_VERSION=24.22.3
 # BUILDER
 ################################
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv_installer
+
+# Exporting the frozen lock is cheap; dependency installation below is cached
+# independently of changes to backend/provider source files.
+FROM ${PYTHON_IMAGE} AS requirements
+USER root
+COPY --from=uv_installer /uv /usr/local/bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+COPY ./src/backend ./src/backend
+COPY ./src/lfx ./src/lfx
+COPY ./src/sdk ./src/sdk
+COPY ./src/bundles ./src/bundles
+COPY ./src/langflow-stepflow/pyproject.toml ./src/langflow-stepflow/pyproject.toml
+COPY ./scripts/ci/export_backend_requirements.py /tmp/export_backend_requirements.py
+RUN python3.14 /tmp/export_backend_requirements.py /tmp/backend-requirements.txt
+
 FROM ${PYTHON_IMAGE} AS builder
 USER root
 COPY --from=uv_installer /uv /usr/local/bin/uv
@@ -23,21 +39,17 @@ WORKDIR /app
 # Required for apify-client
 ENV RUSTFLAGS='--cfg reqwest_unstable'
 
+# Allow slow PyPI responses during parallel, emulated multi-platform builds.
+ENV UV_HTTP_TIMEOUT=180 \
+    UV_HTTP_RETRIES=5
+
 # Install build dependencies
-RUN microdnf install -y tar xz \
+RUN microdnf install -y --setopt=tsflags=nodocs tar xz \
         gcc gcc-c++ make python3.14-devel \
-        gcc \
-        git \
+        git-core openssh-clients \
         libxml2-devel libxslt-devel \
         curl \
     && microdnf clean all
-
-# Copy backend and bundle sources (excludes frontend)
-COPY ./src/backend ./src/backend
-COPY ./src/lfx ./src/lfx
-COPY ./src/sdk ./src/sdk
-COPY ./src/bundles ./src/bundles
-COPY ./docker/build_lxml.sh /tmp/build_lxml.sh
 
 # Create venv and install langflow-base with dependencies
 # Using uv pip instead of uv sync to avoid workspace complexities
@@ -48,9 +60,22 @@ ENV BASH_ENV="" \
     PROMPT_COMMAND=""
 ENV VIRTUAL_ENV="/app/.venv"
 
-# Install the runnable base with PostgreSQL. ``complete`` is retained as an
-# empty 1.12 compatibility alias. Provider extensions are intentionally absent;
-# use a Langflow application image or install the required extension packages.
+COPY --from=requirements /tmp/backend-requirements.txt /tmp/backend-requirements.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --no-deps -r /tmp/backend-requirements.txt \
+    && uv pip install --constraint /tmp/backend-requirements.txt \
+        "plotly>=6.9.0" "kaleido>=1.3.0" \
+        "mem0ai>=2.0.16,<3.0.0" "azure-identity>=1.25.3,<2.0.0"
+
+# Install local code only after the cached third-party dependencies.
+COPY ./src/backend ./src/backend
+COPY ./src/lfx ./src/lfx
+COPY ./src/sdk ./src/sdk
+COPY ./src/bundles ./src/bundles
+COPY ./docker/build_lxml.sh /tmp/build_lxml.sh
+
+# Keep the base, SDK, LFX and every standalone provider bundle.
+# ``complete`` is an empty compatibility alias; PostgreSQL dependencies are installed above.
 # Build lxml against UBI's patched XML libraries instead of its bundled copies.
 ARG BASE_VERSION=""
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -58,43 +83,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         sed -i "s/^version = .*/version = \"${BASE_VERSION}\"/" \
             /app/src/backend/base/pyproject.toml; \
     fi \
-    && uv pip install "lxml==6.1.1" \
-        ./src/sdk \
-        ./src/lfx \
-        "./src/backend/base[complete,postgresql]" \
-        "./src/bundles/lfx-bundles[all-no-torch]" \
-        ./src/bundles/duckduckgo \
-        ./src/bundles/arxiv \
-        ./src/bundles/ibm \
-        ./src/bundles/docling \
-        ./src/bundles/datastax \
-        ./src/bundles/toolguard \
-        ./src/bundles/openai \
-        ./src/bundles/anthropic \
-        ./src/bundles/azure \
-        ./src/bundles/ollama \
-        ./src/bundles/amazon \
-        ./src/bundles/cohere \
-        ./src/bundles/oracle \
-        ./src/bundles/firecrawl \
-        ./src/bundles/nextplaid \
-        ./src/bundles/paddle \
-        ./src/bundles/vllm \
-        ./src/bundles/empiriolabs \
-        ./src/bundles/openai-compatible \
-        ./src/bundles/exa \
-        ./src/bundles/valkey \
-        ./src/bundles/google \
-        ./src/bundles/confluent \
-        ./src/bundles/serply \
-        ./src/bundles/serpingapi \
-        ./src/bundles/microsoft \
-        ./src/bundles/slack \
-        ./src/bundles/memory \
-        "plotly>=6.9.0" \
-        "kaleido>=1.3.0" \
-        "mem0ai>=2.0.16,<3.0.0" \
-        "azure-identity>=1.25.3,<2.0.0"
+    && set -- ./src/sdk ./src/lfx "./src/backend/base[complete,postgresql]" \
+    && for project in ./src/bundles/*/pyproject.toml; do \
+        set -- "$@" "${project%/pyproject.toml}"; \
+    done \
+    && uv pip install --no-deps "$@"
 
 # Install the same base/LFX wheels published by the release workflow. The base
 # wheel includes web assets, which do not belong in the backend-only image.
@@ -117,13 +110,15 @@ FROM ${PYTHON_IMAGE} AS runtime
 USER root
 # Install minimal runtime dependencies
 RUN microdnf update -y \
-    && microdnf install -y curl git libpq libxml2 libxslt shadow-utils tar xz \
+    && microdnf install -y --setopt=tsflags=nodocs curl git-core openssh-clients libpq libxml2 libxslt shadow-utils tar xz \
     && useradd --uid 1000 --gid 0 --no-create-home --home-dir /app/data user \
     && microdnf remove -y shadow-utils \
     && microdnf clean all
-RUN python3.14 -m pip install --no-cache-dir --upgrade "pip==26.2.2"
-COPY --from=builder /usr/local/bin/uv /usr/local/bin/uv
-COPY --from=builder /usr/local/bin/uvx /usr/local/bin/uvx
+COPY --from=uv_installer /uv /usr/local/bin/uv
+COPY --from=uv_installer /uvx /usr/local/bin/uvx
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_HTTP_TIMEOUT=180 UV_HTTP_RETRIES=5 \
+    uv pip install --python "$(command -v python3.14)" --no-deps --upgrade "pip==26.2.2"
 # Install Node.js (required for npx-based MCP stdio servers).
 # NODE_VERSION and the npm major below are coupled: npm 12 requires Node
 # ^22.22.2 || ^24.15.0 || >=26.0.0. Pin the npm major rather than tracking
