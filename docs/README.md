@@ -1,5 +1,12 @@
 # Website
 
+## Dev remediation and staging release records
+
+Start with [deployment/README.md](deployment/README.md) for the applied dev
+configuration, LLM/credential inventory, PostgreSQL and Vault records,
+administrator grant, validation results and staging release gates.
+The [chronological issue log](e2e-upgrade-issues.md) retains detailed evidence.
+
 This website is built using [Docusaurus 3](https://docusaurus.io/), a modern static website generator.
 
 ### Installation
