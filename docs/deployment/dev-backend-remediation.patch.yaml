@@ -1,0 +1,82 @@
+# Strategic merge patch, not a standalone StatefulSet manifest.
+# Requires the preserved signing-key Secret and validated provider Secret.
+# Dev-only: the requested execution flags allow code execution for every authenticated user.
+spec:
+  template:
+    spec:
+      containers:
+        - name: langflow-ide
+          env:
+            - name: LANGFLOW_AGENTIC_EXPERIENCE
+              value: "true"
+            - name: LANGFLOW_ALLOW_CUSTOM_COMPONENTS
+              value: "true"
+            - name: LANGFLOW_CUSTOM_COMPONENT_ADMIN_ONLY
+              value: "false"
+            - name: LANGFLOW_BLOCK_CODE_INTERPRETER_COMPONENTS
+              value: "false"
+            - name: LANGFLOW_SECRET_KEY
+              $patch: delete
+            - name: FORWARDED_ALLOW_IPS
+              $patch: delete
+            - name: LANGFLOW_CONFIG_DIR
+              value: /app/data/langflow
+            - name: LANGFLOW_KNOWLEDGE_BASES_DIR
+              value: /app/vector-store/knowledge_bases
+            - name: LANGFLOW_RATE_LIMIT_TRUST_PROXY
+              value: "true"
+            - name: AZURE_AI_FOUNDRY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: AZURE_AI_FOUNDRY_API_KEY
+            - name: AZURE_AI_FOUNDRY_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: AZURE_AI_FOUNDRY_ENDPOINT
+            - name: GOOGLE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: GOOGLE_API_KEY
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_DEFAULT_REGION
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: AWS_DEFAULT_REGION
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  name: langflow-dev-model-credentials
+                  key: AWS_REGION
+          volumeMounts:
+            - mountPath: /app/data/langflow/secret_key
+              $patch: delete
+            - name: signing-key
+              mountPath: /run/langflow-signing-key
+              readOnly: true
+            - name: vector-data
+              mountPath: /app/vector-store
+      volumes:
+        - name: signing-key
+          secret:
+            secretName: langflow-signing-key
+            defaultMode: 0440
+            items:
+              - key: secret_key
+                path: secret_key
+                mode: 0440
+        - name: vector-data
+          persistentVolumeClaim:
+            claimName: langflow-vector-storage

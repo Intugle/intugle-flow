@@ -1,5 +1,9 @@
 # Upgrade E2E issue log
 
+Release-oriented index: [deployment/README.md](deployment/README.md).
+Use its handoff, model inventory, database and Vault records for staging;
+this file preserves chronological observations, including superseded settings.
+
 ## Scope
 
 Deterministic Playwright checks use the loopback OpenAI stub, one worker, and no
@@ -11,6 +15,8 @@ all flows or memories.
 PR: [Intugle/intugle-flow#10](https://github.com/Intugle/intugle-flow/pull/10)
 
 Branch: `chore/upgrade-langflow-main` → `main`
+
+The PR has since been merged to `main`; the deployment gates below remain open.
 
 - Upstream upgrade and Intugle customizations are ready for review. `docs/` is
   **retained**; the earlier removal was reverted.
@@ -269,3 +275,565 @@ LANGFLOW_JOB_QUEUE_TYPE=asyncio node /tmp/opencode/verify-provided-flow-exports.
 ```
 
 The check exits nonzero while the SAP preservation findings remain.
+
+## Backend multi-platform image build timeout
+
+- The reported ARM64 dependency-install step failed fetching
+  `https://pypi.org/simple/networkx/` after uv's default retries. AMD64 was
+  canceled as a consequence. This error does not establish a package-resolution
+  or ARM64 wheel incompatibility.
+- Set `UV_HTTP_TIMEOUT=180` and `UV_HTTP_RETRIES=5` in the Dockerfile's **builder
+  stage only**. Both settings are supported by its pinned uv 0.10.4; uv defaults
+  are a 30-second HTTP read timeout and three retries. Package versions, TLS
+  verification, indexes, and the runtime environment are unchanged.
+- A cache-only Buildx probe using the same UBI Python 3.14 image and uv version
+  installed/imported `networkx` successfully on AMD64 and ARM64. The AMD64
+  download took about 85 seconds; ARM64 completed its step in about 32 seconds.
+  This verifies the network/package step, not the complete dependency set.
+- The Docker client could not resolve the probe Dockerfile under host `/tmp`;
+  passing that approved file through standard input worked. The user's
+  untracked `Dockerfile.nettest` was preserved.
+- Longer timeouts/retries mitigate slow/transient PyPI responses, but do not
+  repair DNS/proxy/network outages and can make a failed build take longer.
+  No registry image was pushed during this investigation.
+
+## Keep-all-providers / AMD64 build optimization
+
+User-selected scope: **keep all existing providers**, build **AMD64 only** for
+the currently inspected AKS cluster (all eight inspected nodes are AMD64).
+
+- Buildx retained the canceled full-build records even after the harness lost
+  its shell tracking/log. One record resolved 557 ARM64 packages in about
+  21 minutes and 561 AMD64 packages in about 68 minutes before downloading.
+  The final error was cancellation, not a completed image or a proven package
+  incompatibility.
+- Added `scripts/ci/export_backend_requirements.py`: export the frozen workspace
+  lock for base, SDK, LFX and **all 29 existing bundle projects**, with the same
+  `all-no-torch` and PostgreSQL extras and no development groups.
+  The Docker dependency-export stage completed in **0.4 seconds**.
+- Install the pinned third-party requirements separately from local source code,
+  preserving the uv cache and allowing source-only changes to reuse dependency
+  layers. Local packages are installed without re-resolving dependencies; the
+  existing release-wheel checks and final `uv pip check` remain mandatory.
+- Charts and the explicit memory/Azure additions remain installed. Plotly and
+  Kaleido are not in the current workspace lock, so their small additional
+  dependency set still resolves with the runtime lock as constraints.
+- Replace the Git metapackage with `git-core` plus explicit SSH clients, and omit
+  RPM documentation from installation. Git/SSH and all provider packages remain;
+  no SDK, core functionality, compiler calibration or validation was removed.
+  Keeping all providers limits how much the final image can shrink.
+- **Runtime dependency compatibility:** the workspace's `packaging==26.4`
+  override exists for dev-only `virtualenv>=21.15.6`, but LFX, langchainhub and
+  installed legacy tracing/provider SDKs require packaging below 25/26.
+  A local dependency check exposed those conflicts. The runtime export pins
+  `packaging==24.2`, within those SDK ranges, and refuses to do so if runtime
+  `virtualenv` appears. The workspace lock is not modified. OSV reported no
+  advisories for packaging 24.2 at inspection time; this is not a full image
+  security scan.
+- Export-helper unit tests: **3 passed**; Ruff checks passed.
+- The first optimized build hit a separate runtime **pip** download timeout at
+  `files.pythonhosted.org`, canceling the dependency install. That step now uses
+  the same cached uv downloader with timeout/retries and still installs exactly
+  `pip==26.2.2`; TLS and package checks are not disabled.
+- The complete AMD64 image is validated locally as
+  `intugle-flow-backend:optimized-check`, without pushing to the registry.
+  Verified timings, size and runtime checks are recorded below; percentage size
+  savings against a completed baseline are not available.
+- The user's untracked `Dockerfile.nettest` remains untouched.
+
+After successful validation, the deployment build command is:
+
+```sh
+# One-time setup; already completed in this session.
+docker buildx create \
+  --name intugle-host \
+  --driver docker-container \
+  --driver-opt network=host \
+  --buildkitd-flags '--allow-insecure-entitlement network.host'
+
+docker buildx build \
+  --builder intugle-host \
+  --platform linux/amd64 \
+  --network=host \
+  --allow=network.host \
+  -t ontolitedevindiasouth.azurecr.io/intugle-flow-backend:latest \
+  -f docker/build_and_push_backend.Dockerfile \
+  --push .
+```
+
+Host networking was requested for the next build to avoid the build sandbox's
+network path during IPv4/IPv6 troubleshooting. It does not force a particular IP
+family or change the deployed container's network mode. BuildKit must permit the
+`network.host` entitlement; do not disable TLS verification. With a
+docker-container builder, the host namespace is the BuildKit daemon's namespace,
+so using the physical host's network may also require a host-networked builder.
+Do not replace/prune the current builder or start a duplicate build while its
+existing build is still unfinished.
+
+The original AMD64 validation build remained running after the harness reported
+`Shell.NotFoundError` (confirmed by Buildx and its process at 19 minutes).
+Attempting to stop that specific process was denied by the OS; no permission
+escalation was attempted. The separate `intugle-host` builder is now configured
+without changing the selected/default builder. Its first build uses its own
+cache; the previous builder/cache remain intact. The existing build must be
+canceled through its terminal/task controls before a new validation build starts.
+
+On the next verification the original process had already exited, Buildx marked
+its 24-minute record as Error, and no `optimized-check` image existed. No kill or
+cache removal was needed. A new AMD64 validation build was started in the
+background on `intugle-host` with `--network=host --allow=network.host --load`,
+using only the local `intugle-flow-backend:optimized-check` tag. No registry push
+was requested; its final result and image size remain pending.
+
+### Verified host-networked build result
+
+- **Completed successfully:** cold AMD64 build on `intugle-host` in **6 minutes
+  44 seconds** (Buildx record `1lgg3640xyettcj6fobr4c5q3`), versus earlier builds
+  canceled at approximately 100 minutes. This is not a percentage comparison
+  against a completed baseline build.
+- Third-party installation resolved **526 packages in 1.95 seconds**, prepared
+  them in about 55 seconds, and completed the dependency/chart step in about
+  70 seconds. The 32 local projects resolved in 6 ms and installed in about
+  6 seconds including wheel builds.
+- Final compatibility check: **564 installed packages compatible**. The source
+  lxml rebuild and checks against UBI's libxml2 2.12.5 / libxslt 1.1.39 passed;
+  the forbidden-accelerate check also passed.
+- Local image: `intugle-flow-backend:optimized-check`, AMD64, image ID
+  `sha256:70acbce3086c8007d0126dd265dd29aed5a35d0f7ed4ed832e65d45a73928d04`.
+  Uncompressed Docker image size is **2,777,760,475 bytes (2.78 GB / 2.59 GiB)**.
+  Compressed registry size and percentage size savings were not measured.
+- Runtime inspection verified base 1.13.5, SDK, LFX and **all 29 standalone
+  bundle distributions**, Plotly/Kaleido imports, packaging 24.2 and UID 1000.
+- Isolated network-disabled container startup, including fresh SQLite migrations
+  and an ASGI `/health` request, passed with HTTP 200 / `{"status":"ok"}`. No dev
+  database, shared storage, provider API or saved flow was touched.
+- The first smoke command had a test-script syntax typo; corrected without
+  changing the image. Fresh startup then correctly rejected the missing
+  superuser password with auto-login disabled. Repeating with a generated
+  ephemeral password passed; the password was not printed or stored in the
+  repository. **Production must configure `LANGFLOW_SUPERUSER_PASSWORD` as a
+  secret**, rather than bypassing authentication.
+- Non-blocking SDK deprecation warnings were emitted by Sentry/Opik and
+  TwelveLabs/Pydantic during startup. Detailed smoke output is at
+  `/tmp/opencode/backend-image-smoke.log`.
+- No registry push was performed. All-provider scope was preserved; the
+  remaining large native/SDK dependencies limit further image-size reduction
+  without changing that scope. Existing SAP/data-recovery/security rollout gates
+  remain separate from this successful image-build verification.
+
+## Requested restart in Kubernetes namespace `langflow`
+
+- Restarted only the application resources:
+  `statefulset/langflow-service`, `deployment/langflow-service-frontend`, and
+  `deployment/langflow-service-messaging`. PostgreSQL and Redis were not restarted.
+- All three were Ready before restart and use `imagePullPolicy: Always`.
+  Only restart annotations were changed; configured image names were not changed.
+- The optimized backend image was built locally and was not published by this
+  agent. A restart therefore does not establish that this local image is deployed.
+  Docker's ACR inspection returned 401 with this session's credentials; cluster
+  pull credentials are separate. No authentication bypass/retry was attempted.
+- Started background rollout-status watches (180-second timeout per workload)
+  and a bounded 90-second application-log capture; both completed successfully.
+- Verified all three application workloads are 1/1 Ready; all five namespace
+  pods are Running/Ready with zero restart counts. PostgreSQL/Redis retain their
+  pre-existing pod creation timestamps. Backend `/health` returns HTTP 200 /
+  `{"status":"ok"}`.
+- The capture contains 2,537 lines and includes all three new application pods.
+  ANSI formatting caused the first word-boundary filter to miss diagnostics;
+  reviewing and stripping those codes corrected the result.
+  There is **one PermissionError** while attempting `chmod(0600)` on
+  `/app/data/langflow/secret_key`, **2,125 warning-level lines** about unset
+  `FLOW_ID` / `COMPONENT_ID` / `FIELD_NAME`, and **8 deprecation lines**.
+  No HTTP 4xx/5xx lines were found. Messaging explicitly logged successful startup.
+  Private log file: `/tmp/opencode/langflow-rollout-krnsHr.log`.
+- Read-only metadata inspection: the process is UID/GID 1000, but `secret_key`
+  is mode **0777**, owned by UID 0 / GID 1000, on an `azurefile-csi` PVC.
+  The application remains Ready and healthy, but secure key permissions/storage
+  need remediation. No file contents were read, key rotated, permissions changed,
+  or storage configuration modified.
+- Resulting image digests **match the pre-restart digests**:
+  backend `3a50a2a39fbb…`, frontend `e7c31a9a9c75…`, messaging `e2eb432b2cf6…`.
+  This was a restart of existing registry images, not deployment of the local
+  `optimized-check` backend. Publishing an image and selecting its digest are
+  separate actions that were not performed here.
+- Monitoring was bounded to 90 seconds, not an ongoing unattended watch.
+
+## Deployed dev verification — 2026-12-10
+
+### Published/deployed images
+
+- **Confirmed:** ACR backend `latest` and the running `langflow-service-0` pod
+  both reference index digest
+  `sha256:2fed301758b769a8b811630525b0ed9993244763ee9c1f8ae729cb574cef7ec0`,
+  replacing the previous `3a50…` image. The index contains an AMD64 image and
+  its attestation; its compressed image layers total **852,493,151 bytes**.
+- AMD64 manifest: `73a93cbde7fad74fb8cbba246c346df62caf178f2827b673852cd83e29e463e8`.
+  Published config digest: `8299c369ec02e29945e14003ddfaefd08ffb0db1df11bd3d4a4f12197adbf225`.
+  This is a published rebuild, not byte-identical to the earlier local config
+  `70ac…`; runtime package versions were verified directly.
+- Backend/LFX 1.13.5, packaging 24.2, pip 26.2.2, Plotly 7.2.0, Kaleido 1.5.2,
+  UID 1000 and **29 unique standalone bundle distributions** were confirmed.
+  Distribution discovery lists aliases twice through lib/lib64, so a raw count
+  of 58 is not 58 different bundles.
+- ACR frontend `latest` matches the running frontend at `e7c31a9a9c75…`.
+  All five namespace pods remain Ready with zero restart counts.
+
+### PostgreSQL migration
+
+- **Schema upgrade passed:** deployed PostgreSQL `alembic_version` is
+  `b7c9d1e3f508`, matching the single migration head bundled in the running image.
+  Startup logs show PostgreSQL transactional migration execution.
+- Verified storage-migration ledger, Memory, trace/span and A2A task/checkpoint
+  tables exist. The new storage columns and ledger are active.
+- **Vector-data recovery has not passed:** `NewDocument` remains Chroma,
+  `needs_attention`, with 222 cached chunks. Its ledger reports
+  `legacy_source_missing` in the discovered phase. This is distinct from a
+  failed Alembic schema migration; no retry or data repair was performed.
+
+### Live feature checks
+
+| Feature | Result | Evidence / limit |
+| --- | --- | --- |
+| Dev sidebar → Intugle Flow | Pass | Existing authenticated session navigated from `dev.intugle.ai` to `flow-dev.intugle.ai/flows`. |
+| Branding/theme | Pass | Intugle Flow document title; header toggle changed both `aria-pressed` and `#body.dark`, then restored the original theme. |
+| A2A publish/conversation | Pass with HTTPS issue | Published a temporary no-LLM agent, loaded its card and completed two exact-echo turns using a temporary API key. Card advertises HTTP; see below. |
+| Playground | Pass | Temporary chat-input/output graph completed and returned the exact test message. |
+| Traces | Pass | All three test runs appeared; span tree and input/output inspected; JSON download contained three runs; flow-scoped Clear All returned zero runs. |
+| Flow export/import | Pass | Downloaded valid JSON with credentials excluded; imported as a separate `(1)` flow with two regenerated node IDs and remapped edge; description preserved, original unchanged, imported echo execution passed. |
+| Memories | Blocked | Tab and creation modal render; SQLite Local is offered, but no configured/enabled embedding model is available. No memory was created. Persistence configuration is unsafe as described below. |
+| Model-driven Agent/orchestration | Blocked | This account has no configured providers and all model-enable flags are false. Credentials/policy were not changed and no live LLM was invoked. |
+| MCP tool execution | Blocked by policy | New STDIO server creation returned 403: admin-only while custom execution is restricted. Existing project-server tool discovery hits the same guard. No permission bypass or tool execution attempted after confirmation. |
+
+### Remaining dev blockers
+
+1. **Ephemeral vector root:** effective settings are
+   `knowledge_bases_dir="~/.langflow/knowledge_bases"` with `HOME=/tmp`, resolving
+   to `/tmp/.langflow/knowledge_bases`. `LANGFLOW_KNOWLEDGE_BASES_DIR` is unset;
+   `/tmp` is confirmed to be a Kubernetes `emptyDir`, while the persistent data
+   volume is mounted at `/app/data`. New SQLite vector
+   data would not survive pod replacement. Configure supported persistent
+   storage before enabling Memory/KB creation. Do not blindly put SQLite on the
+   existing Azure Files share; its filesystem/locking/migration support must be
+   validated, or use an appropriate block/local or remote vector backend.
+2. **NewDocument source recovery:** resolve the correct source/identity and its
+   persisted directory, not merely the database counts or same-name empty
+   sidecar. The stored 222 chunks have not been recovered.
+3. **HTTPS forwarding/public URL:** `/api/v1/models/` redirects with 307 to
+   `http://flow-dev.intugle.ai/api/v1/models`; the browser blocks that downgrade.
+   The canonical `/api/v1/models` returns 200. Published A2A cards likewise
+   advertise an HTTP JSON-RPC URL, although the built-in UI uses HTTPS and its
+   test passes. Correct trusted proxy forwarding/public URL generation before
+   relying on external clients; do not disable mixed-content/TLS protection.
+4. **Model setup:** current account provider status is unconfigured/disabled,
+   and model flags are false. Provider credentials and explicit model policy
+   setup are needed for real Agent runs and embedding-backed Memories.
+5. **Secret-key permissions:** metadata still reports mode 0777 on the Azure
+   Files-backed secret-key file. No key value was exposed, rotated or changed;
+   secure storage/permissions still need remediation.
+6. **MCP access:** use an authorized administrator to test STDIO, or a suitably
+   approved HTTP server for standard users. Tool-list update returned HTTP 200
+   at the outer component endpoint but logged the underlying 403/ValueError;
+   the optimistic node disappeared during this failed discovery. Do not count
+   that as successful tool execution.
+
+### Cleanup and testing limits
+
+- Deleted all four temporary flow IDs through the authenticated API (response:
+  `deleted: 4`) and the temporary API key (200). API and PostgreSQL verification
+  show zero remaining test flows/key; the original six account-visible flows
+  remain. Existing flow/data configuration was not changed.
+- The small temporary MCP echo script was compiled/written only under pod `/tmp`,
+  never executed through the denied server configuration, and removed. No
+  persistent server was created; existing MCP settings/permissions were unchanged.
+- Export artifact: `/tmp/opencode/dev-verification-export-f57cf095.json`.
+  Initial deployed startup/migration log capture:
+  `/tmp/opencode/langflow-dev-check-GWghIi.log`.
+- Native picker restrictions were handled using the actual file input. One
+  diagnostic JSON parse tried to parse a truncated retained network body; that
+  was a diagnostic-tool limit, not an import failure.
+- Tests were sequential and used no skills/subagents or live LLMs. No rollout,
+  image publication, credentials/model-policy changes, migrations or storage
+  repairs were initiated during this verification.
+
+## Authorized dev remediation — 2026-12-10
+
+This section supersedes the configuration/provider blockers in the initial dev
+verification above. The schema upgrade is complete; legacy data recovery is not.
+
+### Applied configuration and backup
+
+- Created `langflow-vector-storage`: **20 GiB / ReadWriteOnce / managed-csi**.
+  The backend now uses `/app/vector-store/knowledge_bases` on Azure Disk, not
+  ephemeral `/tmp` or Azure Files SMB for SQLite vectors.
+- Preserved the existing signing key exactly in `langflow-signing-key`. Mounted
+  the Secret read-only at `/run/langflow-signing-key`; after comparing the raw
+  file, Secret and protected backup byte-for-byte, atomically replaced only
+  `/app/data/langflow/secret_key` with a symlink to the Secret. Effective mode is
+  **0440**. Key continuity and the symlink survived pod replacement. No rotation
+  or credential values were printed.
+- The first full `pg_dump` exceeded PostgreSQL's **192 MiB** memory limit and
+  caused an OOM restart. Its partial output is invalid and must not be restored.
+  A scoped `NewDocument` backup succeeded. Raised PostgreSQL's memory limit to
+  **1 GiB**, memory request to **256 MiB**, and CPU limit to **500m**; the rollout
+  completed. A subsequent full custom-format dump succeeded (**25,925,210 bytes**).
+  A restore rehearsal of that dump has not been performed.
+- Protected backups and applied JSON patches are under
+  `/tmp/opencode/intugle-dev-remediation-2pzip2pn/`; these include secrets and are
+  **not repository artifacts**. Do not publish them.
+- Sanitized repository artifacts:
+  `deployment/dev-vector-storage.yaml` and
+  `deployment/dev-backend-remediation.patch.yaml`, plus
+  `deployment/dev-postgresql-resources.patch.yaml`.
+  The latter is a strategic merge patch for `langflow/langflow-service`, not a
+  complete StatefulSet. Secrets must already exist with the preserved/validated
+  values; never regenerate the signing key. On a fresh instance, provision the
+  config-path symlink to `/run/langflow-signing-key/secret_key` before startup.
+  Do not apply it to other environments without validating their storage and
+  proxy boundaries.
+
+### HTTPS forwarding
+
+- Updated only the `flow-dev.intugle.ai` block in the **init-container config
+  source** of `dev/dev-gateway`, not just its generated runtime file.
+- Each of the three proxy locations now overwrites these headers:
+
+  ```nginx
+  proxy_set_header Host $host;
+  proxy_set_header X-Forwarded-Host $host;
+  proxy_set_header X-Forwarded-For $remote_addr;
+  proxy_set_header X-Forwarded-Proto $scheme;
+  proxy_set_header X-Real-IP $remote_addr;
+  ```
+
+  Preserve escaped nginx variables in the init-container shell heredoc.
+- Langflow's Gunicorn worker explicitly overrides `FORWARDED_ALLOW_IPS`.
+  Enabled the supported `LANGFLOW_RATE_LIMIT_TRUST_PROXY=true` setting and
+  removed the ineffective environment override. This setting trusts **all**
+  incoming peers: keep the backend private and ensure only trusted gateway
+  traffic can reach it. A restrictive NetworkPolicy was not added/verified.
+- Gateway rollout and `nginx -t` passed. The public trailing-slash models URL
+  now returns **307 to `https://flow-dev.intugle.ai/api/v1/models`**.
+  Supplying spoofed forwarded-protocol/host/client-IP headers still redirects
+  to the canonical HTTPS URL. The backend service is confirmed **ClusterIP**.
+  Health returns **200**. Published A2A card URLs were not separately retested
+  after this correction.
+
+### Provider and persistent Memory checks
+
+- Validated shared dev database credentials without printing them:
+  Azure `gpt-4.1` completion and `text-embedding-3-small` embeddings
+  (**1536 dimensions**); Google `gemini-2.5-flash` completion; AWS STS identity
+  and a tiny Bedrock completion in `ap-south-1`.
+- Added provider environment references to `langflow-dev-model-credentials`.
+  Enabled only the three validated Azure/Google model selections for the
+  authenticated test account through the application API. Other users' model
+  enablement was not modified. Kept all installed provider bundles.
+- A disposable Chat Input → Agent → Chat Output flow returned **200 / `OK`**
+  using Azure `gpt-4.1`, and **200 / `OK.`** using Google `gemini-2.5-flash`.
+  AWS was verified directly through its SDK, not through an application Agent.
+- A disposable SQLite Memory using Azure embeddings accepted a manual flush
+  (**202**) and ingested both chat messages. After backend pod replacement,
+  its API still returned **two messages**. The PVC's `vectors.sqlite3`
+  retained **two chunks**, and `PRAGMA integrity_check` returned **ok**.
+  A semantic retrieval query was not tested.
+- Authenticated project **Streamable HTTP MCP** works for the standard user:
+  initialize **200**, initialized notification **202**, tools/list **200**.
+  Endpoint:
+  `/api/v1/mcp/project/{project_id}/streamable`.
+  No listed user flow was invoked. STDIO remains intentionally admin-only;
+  no restriction was bypassed.
+- Removed the disposable Memory and flow; authenticated GETs confirm **404**.
+  All three temporary API keys were deleted, and the API reports zero remaining
+  remediation keys. The original six account-visible flows remain.
+  Memory deletion left its SQLite file on disk; removed only the test-owned
+  storage directory identified by its exact owner and knowledge-base UUID.
+  Backend/PVC server-side dry-runs and mount/key/proxy assertions passed.
+
+### Recovery blockers and limits
+
+- Both current storage and the **2026-11-25T08:57:21Z Azure Files snapshot**
+  contain a **zero-byte `NewDocument/chroma.sqlite3`**, a journal and a zero-count
+  sidecar, not a usable vector backup. The owner's current/snapshot upload folder
+  contains only `metadata_columns.csv`, not the original PDF.
+- `NewDocument` retains its original ID, owner and cached **222 chunks /
+  36,963 words**. It remains fenced as `needs_attention / legacy_source_missing`.
+  Cached counts are not source text or recovered vectors. The user will supply
+  the **original PDF** before a faithful rebuild/recovery is attempted.
+- Vault is initialized but **sealed (503)**. The provided access token cannot
+  unseal it. Inline validated dev provider credentials allowed these checks;
+  Vault unsealing still requires its authorized operators.
+- Historical Azure Files snapshots and protected backups retain the original
+  signing key; their access controls remain important. They were not deleted.
+- SAP export edge/model preservation, image security scanning, and a complete
+  end-to-end regression rerun remain open. Original exports and the saved local
+  Support & Research Hub demo were not changed.
+
+## Correct dev Vault and credential reconciliation — 2026-12-10
+
+- The user identified the actual dev Vault as **`vault/vault-autounseal-0`**,
+  service `vault-autounseal.vault.svc.cluster.local:8200`. The earlier sealed
+  `dev/dev-vault` check targeted a different instance and is **not a blocker
+  for the correct dev Vault**.
+- From the Langflow pod, the correct Vault's health returned **200**,
+  initialized, unsealed, active, version **1.21.2**. The supplied token's
+  self-lookup returned **200**. It has **root** policy; it was used only for
+  this authorized verification and was **not** injected into Langflow.
+  Runtime Vault integration must use a suitably scoped workload identity/token,
+  not this root credential.
+- Read only the selected shared dev `public.llm_models.cred_path` references
+  using the **KV v2** mount `dev/subscriptions/`. No subscription-specific
+  credential was assigned to the shared application; no Vault secret was
+  written, token created, policy changed or sealing configuration modified.
+- Vault Azure `gpt-4.1` and Google `gemini-2.5-flash` API keys match the
+  previously validated deployed values. Azure tiny completions passed for
+  the referenced `gpt-4.1` and separate-resource `gpt-4o-mini` deployments.
+  The latter was **not** enabled against the shared `gpt-4.1` endpoint.
+- Vault AWS credentials differed from the earlier inline database values.
+  Their STS identity and tiny Bedrock completion both passed in `ap-south-1`.
+  Backed up the existing provider Secret privately, then replaced **only the
+  two AWS credential fields** with those validated shared dev Vault values.
+  Azure/Google credentials, AWS region and signing key were unchanged.
+- Backend rollout completed. From the new pod, AWS STS identity passed;
+  signing-key symlink/byte continuity and effective **0440** mode passed.
+  All five Langflow pods are Ready with zero restart counts, health is **200**,
+  and the models trailing-slash redirect remains canonical **HTTPS**.
+- Vault memory configurations (rows 44 and 78) each validated an Azure `ada`
+  embedding deployment with **1536 dimensions**. They differ from the earlier
+  inline configurations. Do **not** substitute them for `NewDocument`'s original
+  Azure `text-embedding-3-small` selection merely because dimensions match.
+- This is a **one-time validated Secret reconciliation**, not automatic Vault
+  synchronization. Protected credential reads/backups remain outside the repo.
+  No additional model credentials are needed for the tested providers.
+  `NewDocument` still awaits the original PDF; SAP export preservation,
+  semantic Memory retrieval, A2A-card URL revalidation, full regression/security
+  scanning and a backup restore rehearsal remain unverified.
+
+## Regression and remaining dev checks — 2026-12-10
+
+| Check | Result |
+| --- | --- |
+| Storage upgrade, owner rename, upgrade controller, build requirements export | **74 passed**, one dependency deprecation warning. |
+| Full frontend Jest suite | **761 suites / 8,246 tests passed**. This run preceded the subsequent MCP/handle fixes below. |
+| Combined feature Playwright suite | **13/14 passed**, one Chromium worker, no retries. Export/import timed out waiting for Share before its assertions ran. |
+| Isolated export/import rerun | **1/1 passed**, tracing enabled. Do not erase the initial combined-run loading failure. |
+| Full PostgreSQL backup restore | **Passed** in a network-isolated, temporary PostgreSQL 18 container. Restored head `b7c9d1e3f508`, 119 flows and one knowledge base. Original NewDocument ID/owner and `needs_attention` fence preserved. Ownership/grants deliberately excluded; vectors are not part of this dump. Container removed. |
+| Live dev A2A | **Passed**: card URL is canonical HTTPS; two JSON-RPC turns returned `ACK` with completed tasks. |
+| Live dev Memory retrieval | **Passed**: two ingested messages; Azure `text-embedding-3-small` semantic search returned the expected fictional Juniper desk fixture. Test Memory/flow/key and exact residual SQLite directory removed. |
+| Six original supplied exports | **5/6 passed** again, all cleanup/source-hash checks passed. SAP still loses one File edge and changes three Azure model selections in the local stub environment. |
+| SAP on authenticated dev | API import retained **20 nodes / 21 edges** and all three Azure `gpt-4.1` selections, but the editor did not render, with template-update 403 and refresh 401 errors. No successful dev UI export or workflow execution is claimed. Test flow removed. |
+| Deployed backend vulnerability scan | See scan limits and findings below; **not a clean security gate**. |
+
+Local pre/post E2E resource-ID checks matched all **139 existing flows**;
+Support & Research Hub and Support Memory remain present. Removed exactly the
+two `a2a-e2e` API keys created during this run. Dev fixtures were removed by their
+recorded IDs; user-created flows appearing during testing were retained.
+
+### Image scan findings
+
+- Exact deployed backend index:
+  `sha256:2fed301758b769a8b811630525b0ed9993244763ee9c1f8ae729cb574cef7ec0`,
+  AMD64. Initial unauthenticated registry access failed; an authenticated full
+  scan then timed out after ten minutes without a usable report.
+- Authenticated metadata-focused scan completed with updated Trivy DB:
+  **0 critical, 28 high, 8 medium, 27 low** findings (**63 unique
+  vulnerability/package/version pairs**).
+- This scan includes OS and library package vulnerabilities but skips native
+  `.so`/`.so.*` file analysis. It is not a complete native-binary/security audit.
+- High findings include npm's bundled `tar` **7.5.22** (22 findings;
+  fixes include 8.0.0/8.0.2), Python `msgpack` **1.1.2** (fixes 1.2.1/1.2.3),
+  `semver` **2.13.0** (3.1.3), `setuptools` **70.3.0** (78.1.1), and
+  `urllib3` **2.7.0** (2.8.0). These are scanner findings, not proof of
+  exploitability. No dependency changes or image rebuild was made during scanning.
+- Report:
+  `/tmp/opencode/intugle-deployed-backend-trivy-metadata-20261210.json`.
+  Full frontend results:
+  `/tmp/opencode/intugle-regression-jest-20261210.json`.
+
+## Requested MCP, Assistant and flow-access repairs — 2026-12-10
+
+### Explicitly authorized dev policy
+
+The user requested these settings after being told that disabling the policy
+allows **every authenticated dev user** to execute backend code:
+
+```text
+LANGFLOW_AGENTIC_EXPERIENCE=true
+LANGFLOW_ALLOW_CUSTOM_COMPONENTS=true
+LANGFLOW_CUSTOM_COMPONENT_ADMIN_ONLY=false
+LANGFLOW_BLOCK_CODE_INTERPRETER_COMPONENTS=false
+```
+
+- Applied only to `langflow/langflow-service`; rollout passed and health is 200.
+  Production was not changed. Authentication remains enabled; signing key,
+  persistent storage and provider credentials were retained.
+- The earlier “STDIO/Assistant remain admin-only” observations describe the
+  prior configuration, not the explicitly requested current dev policy.
+  Restrict dev access to trusted users: code execution can access mounted
+  provider secrets and application data. The later administrator allowlist does
+  **not** limit execution while `CUSTOM_COMPONENT_ADMIN_ONLY=false`.
+- Current authenticated `GET /api/v2/mcp/servers?action_count=true` returned
+  **200**: `intugle-flow-agentic` has **19 tools**, `lf-starter_project`
+  has **8**, both STDIO, with no discovery error.
+- The UI Assistant answered **Hello** successfully using Azure `gpt-4.1`,
+  with no administrator restriction. No requested flow execution was performed.
+
+### Verified administrator grant
+
+- User explicitly selected **current account only** after identity verification.
+  Promoted `workos-1b997aee6dc9`,
+  ID `3e4f52d2-9b3d-4920-b619-1868b15c5742`, through the application user
+  PATCH API using the existing configured administrator.
+- Verified active signed-in identity and ownership before the grant. Browser
+  `users/whoami` confirms `is_superuser=true`. No other account or password was
+  changed. The temporary native administrator session was logged out.
+
+### Flow-access and edge repair
+
+- Requested flow `8cce1156-7f65-41d1-8579-0b855d04ee8a` is **Multi Agent Flow**,
+  owned by the verified account in folder
+  `c58ab077-5f5b-4b82-a71e-702e9efa2934`. Both URL forms are supported routes;
+  the flow was not missing or owned by a different user.
+- After the policy correction, its API returned **200**, and its editor rendered
+  with Playground/Share and the original four connections visible.
+- Subsequent backup comparison caught a real upgrade edge-loss bug:
+  Chat Output changed its input-widget `type` from `str` to `other`, while still
+  accepting Message. The editor's edge cleanup removed the last
+  Agent → Chat Output connection on autosave.
+- Restored only that missing connection through the authenticated flow PATCH,
+  using the **current `other` target handle** and preserved Message types.
+  Response has **six nodes / four edges**; the repair itself did not change nodes.
+  Reopening the exact requested URL preserved all four edges, and the canvas
+  displayed all four connections, including Agent → Chat Output.
+  Protected before/after snapshots are outside the repository. Existing Agent
+  model values were initially empty, and UI hydration selected a default model;
+  no Agent provider selection or prompt was manually overwritten.
+
+### Source fixes and deployment distinction
+
+- `api/v2/mcp.py` now reports restricted STDIO discovery as a **per-server error**,
+  rather than rejecting the whole server list. It still never launches a
+  restricted process; creation/execution guards remain intact. Mixed HTTP/STDIO,
+  all three restriction flags and project isolation were tested:
+  **71 backend tests passed**.
+- `reactflowUtils.ts` preserves compatible `str` → `other` input handles when
+  explicit accepted connection types still match. Incompatible/hidden/invalid
+  connections still drop. Regression and connected edge-cleanup suites:
+  **4 Jest suites / 25 tests passed**; Biome checks passed.
+- These source fixes are **local, not rebuilt into the deployed images**.
+  Immediate live behavior was repaired by the requested dev configuration and
+  canonical saved handle. Other older flows may still require the frontend fix
+  before their first upgrade; do not claim a new image was deployed.
+
+### Credential locations
+
+- Shared deployed model credentials:
+  Kubernetes Secret **`langflow/langflow-dev-model-credentials`**.
+- Source-of-truth dev references: **`vault/vault-autounseal`**, KV v2 mount
+  **`dev/subscriptions/`**, referenced by **`legoaidb.public.llm_models.cred_path`**.
+  Earlier inline database configurations also contain credentials; they can
+  differ from Vault. This remediation is not automatic Vault synchronization.
+- User-saved application variables are encrypted in Langflow PostgreSQL's
+  **`variable`** table; MCP configuration secrets are encrypted in
+  **`mcp_server`**. The preserved signing/encryption key is in
+  **`langflow/langflow-signing-key`**, mounted read-only through the config symlink.
+  No secret values, root Vault token or passwords were printed or committed.
