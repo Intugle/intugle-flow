@@ -1092,7 +1092,15 @@ async def test_v2_mcp_action_count_does_not_spawn_stdio_under_code_execution_loc
 
     response = await client.get("/api/v2/mcp/servers?action_count=true", headers=logged_in_headers)
 
-    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == [
+        {
+            "name": "blocked-stdio",
+            "mode": "stdio",
+            "toolsCount": None,
+            "error": "MCP stdio servers are restricted to administrators when custom code execution is restricted.",
+        }
+    ]
     update_tools.assert_not_awaited()
 
 

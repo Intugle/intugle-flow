@@ -159,23 +159,41 @@ async def test_cancellation_reaps_real_processes_before_readmitting_requests(dis
     assert result["toolsCount"] == 1
 
 
-async def test_code_execution_restriction_precedes_discovery(discovery_db, server_scripts, processes, monkeypatch):
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("allow_custom_components", False),
+        ("custom_component_admin_only", True),
+        ("block_code_interpreter_components", True),
+    ],
+)
+async def test_code_execution_restriction_precedes_discovery(
+    discovery_db, server_scripts, processes, monkeypatch, setting, value
+):
     user = await _register(discovery_db, server_scripts[0], 1)
     settings = get_settings_service()
-    monkeypatch.setattr(settings.settings, "custom_component_admin_only", True)
-    with pytest.raises(HTTPException) as exc:
-        await get_servers(user, discovery_db, None, settings, action_count=True)
-    assert exc.value.status_code == 403
+    monkeypatch.setattr(settings.settings, "allow_custom_components", True)
+    monkeypatch.setattr(settings.settings, "custom_component_admin_only", False)
+    monkeypatch.setattr(settings.settings, "block_code_interpreter_components", False)
+    monkeypatch.setattr(settings.settings, setting, value)
+    [result] = await get_servers(user, discovery_db, None, settings, action_count=True)
+    assert result == {
+        "name": "server-0",
+        "mode": "stdio",
+        "toolsCount": None,
+        "error": "MCP stdio servers are restricted to administrators when custom code execution is restricted.",
+    }
     assert processes[0] == []
 
 
-async def test_http_discovery_loads_user_variables_once_and_closes_clients(discovery_db, monkeypatch):
+async def test_http_discovery_loads_user_variables_once_and_closes_clients(discovery_db, monkeypatch, processes):
     from aiohttp import web
     from langflow.services.auth.utils import encrypt_api_key
     from langflow.services.database.models.variable.model import Variable
     from lfx.base.mcp import util
 
     requests = []
+    monkeypatch.setattr(get_settings_service().settings, "custom_component_admin_only", True)
 
     async def respond(request):
         requests.append((request.method, request.headers.get("Authorization")))
@@ -225,6 +243,14 @@ async def test_http_discovery_loads_user_variables_once_and_closes_clients(disco
                     transport="streamable_http",
                 )
             )
+        discovery_db.add(
+            MCPServer(
+                user_id=user.id,
+                name="blocked-stdio",
+                config={"command": sys.executable, "args": ["-c", "pass"]},
+                transport="stdio",
+            )
+        )
         await discovery_db.commit()
 
         variable_loads = 0
@@ -249,7 +275,16 @@ async def test_http_discovery_loads_user_variables_once_and_closes_clients(disco
         before = _manager_tasks()
         results = await get_servers(user, discovery_db, None, get_settings_service(), action_count=True)
 
-        assert results == [{"name": f"http-{i}", "mode": "streamable_http", "toolsCount": 1} for i in range(2)]
+        assert results == [
+            *[{"name": f"http-{i}", "mode": "streamable_http", "toolsCount": 1} for i in range(2)],
+            {
+                "name": "blocked-stdio",
+                "mode": "stdio",
+                "toolsCount": None,
+                "error": "MCP stdio servers are restricted to administrators when custom code execution is restricted.",
+            },
+        ]
+        assert processes[0] == []
         assert variable_loads == 1
         assert clients
         assert all(client.is_closed for client in clients)

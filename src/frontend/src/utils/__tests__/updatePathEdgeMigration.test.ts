@@ -72,8 +72,10 @@ function buildTypeConverterNode({
 
 function buildLegacyEdge({
   sourceOutputTypes = ["DataFrame"],
+  targetType = "other",
 }: {
   sourceOutputTypes?: string[];
+  targetType?: string;
 } = {}): EdgeType {
   // Edge as SAVED in the legacy flow: handles still reference pre-migration types.
   const sourceHandle = stringify({
@@ -86,7 +88,7 @@ function buildLegacyEdge({
     fieldName: "input_data",
     id: "TypeConverterComponent-koSIz",
     inputTypes: ["Message", "Data", "DataFrame"],
-    type: "other",
+    type: targetType,
   });
 
   return {
@@ -107,7 +109,7 @@ function buildLegacyEdge({
         fieldName: "input_data",
         id: "TypeConverterComponent-koSIz",
         inputTypes: ["Message", "Data", "DataFrame"],
-        type: "other",
+        type: targetType,
       },
     },
   } as unknown as EdgeType;
@@ -124,6 +126,34 @@ describe("LE-1929 update-path edge migration (DataFrame -> Table)", () => {
     expect(result.edges.length).toBe(1);
     // The kept edge must have its source handle rewritten to the migrated Table type.
     expect(result.edges[0].sourceHandle).toContain("Table");
+  });
+
+  it("migrates a str input widget to other without dropping its accepted connection", () => {
+    const edge = buildLegacyEdge({ targetType: "str" });
+    const original = JSON.stringify(edge);
+    const result = cleanEdges(
+      [buildMemoryNode(), buildTypeConverterNode()],
+      [edge],
+    );
+
+    expect(result.brokenEdges).toHaveLength(0);
+    expect(result.edges).toHaveLength(1);
+    expect(result.edges[0].targetHandle).toContain("other");
+    expect(result.edges[0].data?.targetHandle.type).toBe("other");
+    expect(result.edges[0].id).toContain(result.edges[0].targetHandle!);
+    expect(JSON.stringify(edge)).toBe(original);
+  });
+
+  it("still removes a str-to-other connection when its accepted types changed incompatibly", () => {
+    const target = buildTypeConverterNode();
+    target.data.node!.template.input_data.input_types = ["Vector"];
+    const result = cleanEdges(
+      [buildMemoryNode(), target],
+      [buildLegacyEdge({ targetType: "str" })],
+    );
+
+    expect(result.edges).toHaveLength(0);
+    expect(result.brokenEdges).toHaveLength(1);
   });
 
   it("removes an edge whose source is invalid even after the target migration rewrote its id", () => {
