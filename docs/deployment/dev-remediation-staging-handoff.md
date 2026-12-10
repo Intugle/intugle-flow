@@ -208,6 +208,10 @@ Outstanding:
 3. **Image security**: 28 high findings include npm's bundled `tar`, Python
    `msgpack`, `semver`, `setuptools` and `urllib3`. Full analysis timed out;
    the successful metadata scan skipped native `.so`/`.so.*` analysis.
+   The subsequent PR-branch push also reported **147 default-branch dependency
+   findings: 12 critical / 53 high / 45 moderate / 37 low**. This GitHub notice
+   is not a scan of this PR or the deployed image; review both inventories
+   separately before release.
 4. The combined-suite editor-loading timeout and full user-flow execution remain
    unverified after the final fixes.
 

@@ -748,6 +748,11 @@ recorded IDs; user-created flows appearing during testing were retained.
   `/tmp/opencode/intugle-deployed-backend-trivy-metadata-20261210.json`.
   Full frontend results:
   `/tmp/opencode/intugle-regression-jest-20261210.json`.
+- When pushing the remediation PR branch, GitHub reported **147 vulnerabilities
+  on the current default branch** (12 critical, 53 high, 45 moderate, 37 low).
+  This supersedes the earlier default-branch notice recorded near the beginning
+  of this log, but is not a scan of this PR or the deployed backend image.
+  Keep GitHub dependency and image findings as separate release gates.
 
 ## Requested MCP, Assistant and flow-access repairs — 2026-12-10
 
