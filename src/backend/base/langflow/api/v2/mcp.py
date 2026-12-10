@@ -277,9 +277,6 @@ async def get_servers(
         # Return only the server names, with mode and toolsCount as None
         return [{"name": server_name, "mode": None, "toolsCount": None} for server_name in server_list["mcpServers"]]
 
-    for server_config in server_list["mcpServers"].values():
-        ensure_mcp_stdio_access(server_config, current_user, settings_service.settings)
-
     # Load variables once: AsyncSession cannot be used concurrently by discovery workers.
     request_variables = {}
     try:
@@ -308,6 +305,13 @@ async def get_servers(
 
     async def check_server(server_name: str) -> dict:
         server_info: dict[str, str | int | None] = {"name": server_name, "mode": None, "toolsCount": None}
+        try:
+            ensure_mcp_stdio_access(server_list["mcpServers"][server_name], current_user, settings_service.settings)
+        except HTTPException as exc:
+            server_info["mode"] = "stdio"
+            server_info["error"] = str(exc.detail)
+            return server_info
+
         async with discovery_clients() as (mcp_stdio_client, mcp_streamable_http_client):
             try:
                 mode, tool_list, _ = await update_tools(

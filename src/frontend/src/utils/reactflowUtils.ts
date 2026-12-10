@@ -192,10 +192,16 @@ export function cleanEdges(nodes: AllNodeType[], edges: EdgeType[]) {
 
       // Backward compatibility: old flows may have Data/DataFrame types that need to match JSON/Table
       const expectedTargetHandle = scapedJSONStringfy(id);
-      const targetHandlesMatchResult = handlesMatch(
-        expectedTargetHandle,
-        targetHandle,
-      );
+      const targetHandlesMatchResult =
+        handlesMatch(expectedTargetHandle, targetHandle) ||
+        // Message inputs changed widget type from str to other without changing accepted connections.
+        (templateFieldType === "other" &&
+          targetHandleObject.type === "str" &&
+          Boolean(inputTypes?.length) &&
+          handlesMatch(
+            scapedJSONStringfy({ ...id, type: "str" }),
+            targetHandle,
+          ));
       if (
         (!targetHandlesMatchResult ||
           (targetNode.data.node?.tool_mode && isToolMode) ||
