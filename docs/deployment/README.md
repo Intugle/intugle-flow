@@ -8,6 +8,7 @@ Recorded on **2026-12-10** for Intugle Flow **1.13.5**.
 | [Model and credential inventory](dev-model-credentials.md) | Validated models, all 38 shared catalogue entries, tenant boundaries and credential locations. |
 | [Database migration record](database-migration-record.md) | Observed Alembic heads, 64 source-ancestry additions, manual interventions and backup restoration. |
 | [Vault credential migration record](vault-credential-migration.md) | Correct dev Vault, KV v2 references, completed reconciliation and safe staging procedure. |
+| [Read-only storage investigation](knowledge-base-storage-investigation.md) | Upstream comparison, exact NewDocument causes, current/previous logs, Composio blocker and diagnostic. |
 | [Chronological issue log](../e2e-upgrade-issues.md) | Detailed investigation, test evidence, failures and cleanup. |
 
 Sanitized Kubernetes artifacts:

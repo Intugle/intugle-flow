@@ -842,3 +842,131 @@ LANGFLOW_BLOCK_CODE_INTERPRETER_COMPONENTS=false
   **`mcp_server`**. The preserved signing/encryption key is in
   **`langflow/langflow-signing-key`**, mounted read-only through the config symlink.
   No secret values, root Vault token or passwords were printed or committed.
+
+## Intugle Flow live E2E evaluation — 2026-12-11
+
+Tested `https://flow-dev.intugle.ai/flows` with backend digest
+`655bc4e1c2d29b062c097d3ccf2f68f748d6aef33c951cf7f20d5b5649ff46d4` and frontend
+digest `e7c31a9a9c75dd0c63a29fd105722ab85416ddd75221e827a0984bb2d4cca64e`.
+The dedicated remote-dev Playwright configuration avoids launching a local stack
+for live checks. All live-created resources used the unique prefix
+`E2E-IF-7961091b-5dec-4c8f-b309-07d6b48be2b3`; supplied exports were imported
+only as sanitized, renamed copies. Original flows and `NewDocument` were not
+mutated.
+
+### Deterministic and mocked baselines
+
+- The unchanged local combined suite was run three times. The first run was
+  **13/14 passed** because `mcp-e2e.spec.ts:23` timed out waiting for
+  `sidebar-nav-mcp`; artifacts are under
+  `/tmp/opencode/intugle-flow-baseline-run1-artifacts`. Runs two and three each
+  passed **14/14**.
+- The original mocked Assistant run was **7/8 passed** because its assertion
+  expected stale "Langflow Assistant" branding. The corrected assertion says
+  "Intugle Flow Assistant"; its isolated UI rerun passed in **33.1 seconds**.
+  All eight scenarios therefore pass individually, but a new complete eight-test
+  combined rerun was not performed. Evidence:
+  `/tmp/opencode/intugle-flow-assistant-mocked.log` and
+  `/tmp/opencode/intugle-flow-assistant-ui-rerun.log`.
+- The branding-spec correction remains an uncommitted local source change. No
+  frontend/backend fix from this evaluation was built or deployed.
+
+### Real Assistant, Agent, A2A and RAG checks
+
+| Check | Independently verified result |
+| --- | --- |
+| Assistant-created echo | Real Azure `gpt-4.1` graph creation, exact echo `E2E_IF_ECHO_7961091B`, persisted edit, clone execution and credential-free export/import passed. Source/clone IDs were `661e287c-b958-47c5-a7a3-ad155148f048` / `4ba41883-3fe2-46cc-adfb-eeae6c90d7e4`. Exporting an existing owned ID intentionally upserted; cloning required clearing the ID. |
+| Agent tools | Flow `12c6d9de-0712-4be3-9b5a-ff1167487ceb` persisted six nodes/five edges with Azure `gpt-4.1`. Calculator returned exactly `391`; Current Date returned `2026-12-11`; URL `FETCH CONTENT` returned `Example Domain` from `https://example.com/` only. |
+| A2A handoff | Specialist `8098a24b-a8dd-44c5-8ad2-a1630c49421b` and caller `e13431ce-456a-42b5-aa6e-05bdeeaa89ec` persisted the Internal A2A connection. Playground executed `SEND TO AGENT` and returned `SPECIALIST_7961091B\|E2E_IF_HANDOFF_7961091B`, but the caller added an explanatory sentence despite "return only". The handoff passed; strict output-instruction fidelity did **not**. |
+| Authenticated A2A HTTP run | Generated API key `6149e488-1f90-4a55-85b9-2ad84be0977f` ran the caller through `/api/v1/run/{flow_id}` with HTTP 200 and exact `SPECIALIST_7961091B\|E2E_IF_HTTP_7961091B`; no error/fallback text appeared. |
+| RAG ingestion/retrieval | Owned disposable 694-byte PDF passed local `pypdf` round-trip. SQLite KB `1ad679e0-86e7-459b-b623-7d522eeb9c45` completed job `401ec0c6-a1cd-4281-b4f0-5b3700192c02` with one chunk. Flow `2a84e059-dbb7-426f-a084-bf10a4a5da47` used Azure `text-embedding-3-small` and `gpt-4.1`; authenticated execution returned HTTP 200 and exact `SAPPHIRE-LANTERN-47291`, with no `NOT_FOUND`, fallback or error. |
+| RAG round trip | Source export passed a six-node/six-edge and credential-value audit. Clone `eb0f3106-2700-4179-8603-52e3e9e0f0aa` was imported with a cleared ID and cleared KB binding, rebound only to the owned KB, and returned the exact token again with HTTP 200. |
+
+Share → API access displayed working v1/v2 examples, the flow-specific v1 run
+URL and placeholder—not disclosed—key material. This verifies authenticated
+HTTP access, **not** the separate provider-deployment wizard.
+
+### Open defects and external-integration limits
+
+1. **Knowledge selector defect:** Knowledge refresh showed "Error while
+   updating the Component" and `No options found`. After Update, the saved KB
+   value remained but `options=[]` and the selector offered no KB choices. This
+   is a UI/component-discovery failure, separate from the successful independent
+   retrieval executions above.
+2. **Deployment unavailable in this live image:** authenticated
+   `GET /api/v1/deployments` and `/api/v1/deployments/providers` returned 404;
+   direct `/deployments` navigation redirected to `/flows`. No provider deploy
+   was claimed. Local deployment UI/tests do not prove this backend exposes it.
+3. **Gmail discovery blocked:** the disposable Get Profile-only flow used an
+   encrypted temporary credential variable. Component update returned HTTP 400
+   wrapping Composio **401 Invalid API key** (request IDs and key fragments are
+   deliberately omitted here). No Gmail profile read, message access, send,
+   delete or modification occurred; no successful Composio action is claimed.
+   **Follow-up key-type verification:** the subsequently supplied `ck_...`
+   credential failed the component's Platform SDK tool-metadata call with 401 /
+   `APIKey_InvalidAPIKey`, but Composio Connect MCP `initialize` accepted the same
+   credential with HTTP 200 using `x-consumer-api-key`. This proves a
+   consumer-key/Platform-key mismatch, not a revoked or truncated key. The
+   component requires a **Platform Project API key** supplied through
+   `COMPOSIO_API_KEY` / `x-api-key`; no Gmail tool was invoked in either probe.
+4. **Sheets and GitHub not tested:** no approved disposable spreadsheet ID/range
+   was available for a direct Sheets read. GitHub OAuth was not initiated and no
+   GitHub connection was created. No Sheet/repository write, external send or
+   upload was executed.
+5. **Old-version comparison remains blocked:** the signed sanitized `v1.0.3`
+   SAP export and old-version deployment credentials/artifacts were unavailable.
+   Import/render/export checks are not substituted for old-version execution.
+6. Reusable headed Playwright authentication remained unresolved after a
+   9.1-minute WorkOS wait; the manual authenticated browser session was used.
+
+### Six supplied compatibility copies on live dev
+
+Every copy was rendered and exported with **Save with my API keys off**. No
+supplied external-action flow was executed. Model/action selections matched the
+sanitized import in every final comparison.
+
+| Copy | Nodes | Saved/imported edges → exported edges | Result |
+| --- | ---: | ---: | --- |
+| 01 Data Operations | 3 → 3 | 2 → 2 | Pass |
+| 02 Invoice Handler | 7 → 7 | 7 → 6 | **Fail:** Formatter → GoogleSheets edge was removed during render/autosave and the final saved API graph also had six edges. Action disabled; never executed. |
+| 03 SAP | 20 → 20 | 21 → 20 | **Fail export fidelity:** UI export omitted File → MaterialInputParser. A final independent direct GET before deletion still returned the saved 21-edge graph, so this is not recorded as a 21→20 saved-data loss in this run. |
+| 04 API request | 3 → 3 | 2 → 2 | Pass; never executed. |
+| 05 Webhook | 4 → 4 | 2 → 2 | Pass; never executed. |
+| 06 WhatsApp | 22 → 22 | 18 → 18 | Pass after sanitizing only the owned copy; never executed. |
+
+The audit initially treated `doc_key` document identifiers and placeholder
+header examples as possible secrets; those false positives were corrected. It
+then found three genuine pre-existing `Bearer ...` literals nested in generic
+headers in supplied copy 06, which the first sensitive-field scrub had missed.
+Those values were scrubbed only from the disposable remote flow and derived
+artifacts, never reproduced, and the credential-free UI export was repeated.
+All six final exports passed the credential audit. Original supplied files were
+not modified. Results:
+`/tmp/opencode/intugle-flow-compat-export-audit.json` and
+`/tmp/opencode/intugle-flow-compat-live-exports/`.
+
+### Cleanup verification
+
+- Deleted exactly **14 owned flows**, **one KB**, **four API keys**, and **one
+  temporary credential variable**. Flow/key/KB deletions returned 200 and the
+  variable deletion returned 204. Every flow GET and the KB GET subsequently
+  returned 404; key/variable list verification found zero remaining owned items.
+  These endpoints do not support single-key/single-variable GET (405), so those
+  405 responses are not treated as deletion failures.
+- KB API deletion initially left `1/vectors.sqlite3` inside the exact owned UUID
+  directory under `/app/vector-store/knowledge_bases/sqlite/<verified-owner>/`.
+  Removed only directory `1ad679e0-86e7-459b-b623-7d522eeb9c45` in backend pod
+  `langflow-service-0`; repeated name/UUID searches found no residual E2E path.
+  No parent or original KB directory was removed.
+- The post-cleanup flow list exactly matched the **13 protected flows** captured
+  immediately before deletion, including `Custom test`, `New Flow`, the original
+  SAP/Invoice/Data Operations resources and `Multi Agent Flow`. Original KB
+  `test` remained with **659 chunks**. `NewDocument` and its storage were not
+  accessed for mutation.
+- Earlier browser `fetch` DELETE attempts raised
+  `TypeError: Cannot set properties of undefined (setting 'Accept-Language')`.
+  Exact-ID same-origin `XMLHttpRequest` deletes worked around that browser/app
+  interceptor without changing application source or weakening authorization.
+- Resource ledger: `/tmp/opencode/intugle-flow-resource-ledger-7961091b.json`.
+  Protected inventory:
+  `/tmp/opencode/intugle-flow-protected-inventory-before-cleanup-7961091b.json`.

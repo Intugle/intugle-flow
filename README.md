@@ -1,109 +1,103 @@
-<!-- markdownlint-disable MD030 -->
+# Intugle Flow
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/static/img/langflow-logo-color-blue-bg.svg">
-  <img src="./docs/static/img/langflow-logo-color-black-solid.svg" alt="Langflow logo">
-</picture>
+![Intugle Flow](./src/frontend/src/assets/IntugleLogo.svg)
 
-[![Release Notes](https://img.shields.io/github/release/langflow-ai/langflow?style=flat-square)](https://github.com/langflow-ai/langflow/releases)
-[![PyPI - License](https://img.shields.io/badge/license-MIT-orange)](https://opensource.org/licenses/MIT)
-[![PyPI - Downloads](https://img.shields.io/pypi/dm/langflow?style=flat-square)](https://pypistats.org/packages/langflow)
-[![Twitter](https://img.shields.io/twitter/url/https/twitter.com/langflow-ai.svg?style=social&label=Follow%20%40Langflow)](https://twitter.com/langflow_ai)
-[![YouTube Channel](https://img.shields.io/badge/Subscribe-red?logo=youtube&logoColor=white)](https://www.youtube.com/@Langflow)
-[![Discord Server](https://img.shields.io/discord/1116803230643527710?logo=discord&style=social&label=Join)](https://discord.gg/EqksyE2EX9)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/langflow-ai/langflow)
+[![Release Notes](https://img.shields.io/github/release/Intugle/intugle-flow?style=flat-square)](https://github.com/Intugle/intugle-flow/releases)
+[![License](https://img.shields.io/badge/license-MIT-orange)](./LICENSE)
+[![Issues](https://img.shields.io/github/issues/Intugle/intugle-flow)](https://github.com/Intugle/intugle-flow/issues)
 
-[Langflow](https://langflow.org) is a powerful platform for building and deploying AI-powered agents and workflows. It provides developers with both a visual authoring experience and built-in API and MCP servers that turn every workflow into a tool that can be integrated into applications built on any framework or stack. Langflow comes with batteries included and supports all major LLMs, vector databases and a growing library of AI tools.
+**Intugle Flow** is Intugle's fork of [Langflow](https://github.com/langflow-ai/langflow),
+a visual platform for building AI agents and workflows. This repository preserves
+upstream provider integrations while adding Intugle branding and deployment
+customizations. The current source version is **1.13.5**.
 
-## ✨ Highlight features
+Python package names, imports and the `langflow` CLI retain their upstream names.
+Installing the public `langflow` PyPI package or running `langflowai/langflow`
+does **not** install this fork's changes.
 
-- **Visual builder interface** to quickly get started and iterate.
-- **Source code access** lets you customize any component using Python.
-- **Interactive playground** to immediately test and refine your flows with step-by-step control.
-- **Multi-agent orchestration** with conversation management and retrieval.
-- **Deploy as an API** or export as JSON for Python apps.
-- **Deploy as an MCP server** and turn your flows into tools for MCP clients.
-- **Observability** with LangSmith, LangFuse and other integrations.
-- **Enterprise-ready** security and scalability.
+## Features
 
-## 🖥️  Langflow Desktop
+- Visual workflow builder and interactive Playground.
+- Multi-agent orchestration and A2A publishing/conversations.
+- API endpoints, JSON flow export/import, and MCP servers/tools.
+- Knowledge bases and persistent Memory with supported vector backends.
+- Provider bundles, including Azure, Google, OpenAI, AWS and Composio integrations.
+- Traces, span inspection and observability integrations.
+- Authentication, provider controls and administrator policies; review the
+  deployment configuration before exposing code execution.
 
-Langflow Desktop is the easiest way to get started with Langflow. All dependencies are included, so you don't need to manage Python environments or install packages manually.
-Available for Windows and macOS.
+Provider availability is not credential validation. Composio components require
+their own Composio API key and connected accounts; LLM keys do not authorize them.
 
-[📥 Download Langflow Desktop](https://www.langflow.org/desktop)
+## Run this fork from source
 
-## ⚡️ Quickstart
+Prerequisites: Python **3.10–3.14**, Node.js **20.19+**, npm, `make`, and
+[uv](https://docs.astral.sh/uv/getting-started/installation/) **0.4+**.
 
-### Install locally (recommended)
-
-Requires Python 3.10–3.14 and [uv](https://docs.astral.sh/uv/getting-started/installation/) (recommended package manager).
-
-#### Install
-
-From a fresh directory, run:
 ```shell
-uv pip install langflow -U
+git clone https://github.com/Intugle/intugle-flow.git
+cd intugle-flow
+make init
 ```
 
-The latest Langflow package is installed.
-For more information, see [Install and run the Langflow OSS Python package](https://docs.langflow.org/get-started-installation#install-and-run-the-langflow-oss-python-package).
+Set a strong administrator password privately and require authentication (Bash):
 
-#### Run
-
-Official release packages and tagged source archives disable automatic login by default. Set `LANGFLOW_SUPERUSER_PASSWORD` before starting Langflow, then sign in with the username `langflow` (or your configured `LANGFLOW_SUPERUSER`). Development branches retain automatic login by default. See [authentication configuration](https://docs.langflow.org/api-keys-and-authentication#start-a-langflow-server-with-authentication-enabled).
-
-To start Langflow, run:
 ```shell
-uv run langflow run
-```
-
-Langflow starts at http://127.0.0.1:7860.
-
-That's it! You're ready to build with Langflow! 🎉
-
-## 📦 Other install options
-
-### Run from source
-If you've cloned this repository and want to contribute, run this command from the repository root:
-```shell
+read -rsp "Intugle Flow administrator password: " LANGFLOW_SUPERUSER_PASSWORD
+echo
+export LANGFLOW_SUPERUSER_PASSWORD
+export LANGFLOW_AUTO_LOGIN=false
 make run_cli
 ```
-For more information, see [DEVELOPMENT.md](./DEVELOPMENT.md).
 
-### Docker
-Set and export a strong password before starting the container (Bash):
-```shell
-read -rsp "Langflow administrator password: " LANGFLOW_SUPERUSER_PASSWORD; echo
-export LANGFLOW_SUPERUSER_PASSWORD
-docker run -p 7860:7860 -e LANGFLOW_SUPERUSER_PASSWORD langflowai/langflow:latest
-```
-Langflow is available at http://localhost:7860/. Sign in as `langflow` with the password you entered. Official Docker images require authentication by default.
-If you already have an auto-login installation, follow the [upgrade instructions](https://docs.langflow.org/api-keys-and-authentication#upgrade-from-auto-login) before switching defaults.
-For configuration options, see the [Docker deployment guide](https://docs.langflow.org/deployment-docker).
+Open `http://127.0.0.1:7860`. Sign in as `langflow`, or the username configured
+through `LANGFLOW_SUPERUSER`. Never commit passwords or API keys.
 
-## 🛡️ Security
+For hot-reload development, run `make backend` and `make frontend` in separate
+terminals after setup. See [DEVELOPMENT.md](./DEVELOPMENT.md).
 
-For security information, see our [Security Policy](./SECURITY.md).
+## Kubernetes, models and release handoff
 
-## 🚀 Deployment
+Use images built from an Intugle release commit in your own approved registry.
+Pin image digests for deployment; an upstream image or an old dev digest does
+not contain newly merged fork fixes.
 
-Langflow is completely open source and you can deploy it to all major deployment clouds. To learn how to deploy Langflow, see our [Langflow deployment guides](https://docs.langflow.org/deployment-overview).
+Start with [deployment documentation](./docs/deployment/README.md):
 
-## ⭐ Stay up-to-date
+- [Dev remediation and staging handoff](./docs/deployment/dev-remediation-staging-handoff.md).
+- [Validated models and credential locations](./docs/deployment/dev-model-credentials.md).
+- [PostgreSQL migration record](./docs/deployment/database-migration-record.md).
+- [Vault reconciliation and staging procedure](./docs/deployment/vault-credential-migration.md).
+- [Knowledge-base storage investigation](./docs/deployment/knowledge-base-storage-investigation.md).
 
-Star Langflow on GitHub to be instantly notified of new releases.
+The dev deployment is `https://flow-dev.intugle.ai`, reached from
+`https://dev.intugle.ai`. Its permissive custom-code flags are **dev-only**, not a
+recommended staging/production policy.
 
-![Star Langflow](https://github.com/user-attachments/assets/03168b17-a11d-4b2a-b0f7-c1cce69e5a2c)
+### Knowledge-base upgrades
 
-## 👋 Contribute
+Langflow 1.13+ replaces local legacy Chroma storage with SQLite storage. A
+successful PostgreSQL schema upgrade does not prove that legacy vectors were
+recovered. Keep original stores and matching signing keys; do not delete bases,
+clear migration fences or manufacture data from cached chunk counts.
 
-We welcome contributions from developers of all levels. If you'd like to contribute, please check our [contributing guidelines](./CONTRIBUTING.md) and help make Langflow more accessible.
+The [read-only diagnostic](./scripts/diagnostics/knowledge_base_storage.py)
+inspects a selected KB's owner, mounts, paths and migration prerequisites without
+running a migration. Read the investigation before attempting recovery.
 
----
+## Security and contribution
 
-[![Star History Chart](https://api.star-history.com/svg?repos=langflow-ai/langflow&type=Timeline)](https://star-history.com/#langflow-ai/langflow&Date)
+- See [SECURITY.md](./SECURITY.md) and [CONTRIBUTING.md](./CONTRIBUTING.md).
+- Keep provider credentials in approved secret storage and encrypted application
+  variables, not flow exports, source files, logs or Git.
+- Custom components, the Assistant and STDIO MCP can execute backend code.
+  Grant access only to trusted users and use the appropriate environment policy.
+- Review recorded security and data-recovery blockers before promoting a release.
 
-## ❤️ Contributors
+## Upstream attribution
 
-[![langflow contributors](https://contrib.rocks/image?repo=langflow-ai/langflow)](https://github.com/langflow-ai/langflow/graphs/contributors)
+Intugle Flow is based on the MIT-licensed
+[Langflow project](https://github.com/langflow-ai/langflow). Original licensing,
+copyright notices and upstream contributor attribution are retained. Upstream
+documentation remains useful for compatible APIs/components, but fork release
+and deployment records are maintained in this repository.

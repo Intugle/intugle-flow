@@ -1,0 +1,2 @@
+FROM alpine:latest
+RUN apk add --no-cache curl >/dev/null 2>&1 && (curl -s -o /dev/null -w "pypi: HTTP %{http_code} time %{time_total}s speed %{speed_download}B/s\n" --max-time 25 https://pypi.org/simple/aiohttp/ || echo "pypi FAILED from buildkit")
